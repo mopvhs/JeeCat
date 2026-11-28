@@ -62,6 +62,9 @@ public class OceanUpContext implements Serializable {
     // 查询失败remarks
     private String failRemarks;
 
+    /** 每次解析调用独立标识，保留重试和人工重跑后的真实事件顺序。 */
+    private String monitorAttemptId;
+
     // 相似的消息
     private List<MaocheMessageSyncIndex> similarMessages;
 

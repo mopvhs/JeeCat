@@ -129,7 +129,13 @@ public class JdUpOceanStage extends AbstraUpOceanStage {
                 messageSync.addApiError(apiError);
                 throw new QueryThirdApiException(QueryThirdApiException.QUERY_FAIL_NO_RETRY, errorMessage);
             }
-            throw new QueryThirdApiException(QueryThirdApiException.QUERY_FAIL, "转换异常");
+            String fallback = doDwz == null ? "京东转链接口未返回结果"
+                    : "京东转链失败（code=" + doDwz.getCode() + "）：" + doDwz.getMessage();
+            String reason = parseFailureReason(command, fallback);
+            Map<String, Object> apiError = new HashMap<>();
+            apiError.put("url", reason);
+            messageSync.addApiError(apiError);
+            throw new QueryThirdApiException(QueryThirdApiException.QUERY_FAIL, reason);
         }
 
         List<ShortUrlDetail> urlDetails = command.listShortDetails();
@@ -177,7 +183,8 @@ public class JdUpOceanStage extends AbstraUpOceanStage {
         if (CollectionUtils.isEmpty(promotions) && MapUtils.isEmpty(tbProductMap)) {
             apiError.put("url", "订单侠jd接口信息查询未找到数据");
             messageSync.addApiError(apiError);
-            throw new QueryThirdApiException(QueryThirdApiException.QUERY_FAIL, "订单侠jd接口信息查询未找到数据");
+            throw new QueryThirdApiException(QueryThirdApiException.QUERY_FAIL,
+                    parseFailureReason(command, "订单侠jd接口信息查询未找到数据"));
         }
     }
 

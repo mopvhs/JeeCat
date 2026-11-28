@@ -496,7 +496,8 @@ public class CommandService {
                 return;
             }
         } else {
-            apiError = exchange.searchUrl + "订单侠搜索失败：" + result.getMessage();
+            // URL 已保存在详情字段，短原因不拼链接，避免长地址遮住实际错误。
+            apiError = "订单侠搜索失败：" + (result == null ? "接口未返回结果" : result.getMessage());
             exchangeRedirectFallback(exchange);
             if (StringUtils.isNotBlank(exchange.failureReason)) {
                 failJdLink(exchange, exchange.failureReason, startTime);

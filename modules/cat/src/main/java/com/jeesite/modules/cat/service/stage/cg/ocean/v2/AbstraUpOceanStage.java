@@ -33,6 +33,7 @@ import com.jeesite.modules.cat.service.es.dto.MaocheMessageProductIndex;
 import com.jeesite.modules.cat.service.es.dto.MaocheMessageSyncIndex;
 import com.jeesite.modules.cat.service.message.DingDingService;
 import com.jeesite.modules.cat.service.monitor.OceanMonitorReporter;
+import com.jeesite.modules.cat.service.monitor.OceanFailureReason;
 import com.jeesite.modules.cat.service.stage.cg.ocean.SimilarContext;
 import com.jeesite.modules.cat.service.stage.cg.ocean.SimilarDetail;
 import com.jeesite.modules.cat.service.stage.cg.ocean.exception.QueryThirdApiException;
@@ -99,6 +100,7 @@ public abstract class AbstraUpOceanStage implements OceanUpStage {
     @Override
     public void process(OceanUpContext context) {
 
+        context.setMonitorAttemptId(java.util.UUID.randomUUID().toString());
         reportParseEvent(context, "STARTED", "INIT", null, null);
 
         try {
@@ -161,7 +163,7 @@ public abstract class AbstraUpOceanStage implements OceanUpStage {
 
                         String affType = syncDO.getAffType();
                         OceanUpContext retryContext = new OceanUpContext(syncDO);
-                        reportParseEvent(context, "WAITING", "RETRY", "PARSE_UPSTREAM_RETRY", "第三方接口失败，进入业务既有重试流程");
+                        reportParseEvent(context, "WAITING", "RETRY", "PARSE_UPSTREAM_RETRY", "解析失败，准备重试：" + e.getMessage());
                         process(retryContext);
                         return;
                     }
@@ -182,9 +184,28 @@ public abstract class AbstraUpOceanStage implements OceanUpStage {
         } catch (Exception e) {
             log.error("公海流程处理异常 message :{}", JsonUtils.toJSONString(context.getMessageSync()), e);
             updateFailQueryProduct(context, OceanStatusEnum.FAIL);
-            reportParseEvent(context, "FAILED", OceanStatusEnum.FAIL.name(), "PARSE_EXCEPTION", e.getMessage());
+            reportParseEvent(context, "FAILED", OceanStatusEnum.FAIL.name(), "PARSE_EXCEPTION", OceanFailureReason.exception(e));
             DingDingService.sendParseDingDingMsg("公海流程处理异常 message :{}, e:{}", JsonUtils.toJSONString(context.getMessageSync()), e.getMessage());
         }
+    }
+
+    /** 优先使用当前转链上下文中的短原因，不读取历史 remarks，避免混入上次失败。 */
+    protected String parseFailureReason(CommandContext command, String fallback) {
+        List<String> reasons = new ArrayList<>();
+        if (command != null) {
+            if (CollectionUtils.isNotEmpty(command.getErrors())) {
+                reasons.addAll(command.getErrors());
+            }
+            for (ShortUrlDetail detail : command.listShortDetails()) {
+                if (detail != null && !Boolean.TRUE.equals(detail.getApiRes())
+                        && StringUtils.isNotBlank(detail.getErrorMsg())) {
+                    reasons.add(detail.getErrorMsg());
+                }
+            }
+        }
+        String reason = reasons.stream().filter(StringUtils::isNotBlank)
+                .distinct().collect(Collectors.joining("；"));
+        return OceanFailureReason.safe(StringUtils.isBlank(reason) ? fallback : reason);
     }
 
     private void reportParseEvent(OceanUpContext context,
@@ -215,11 +236,11 @@ public abstract class AbstraUpOceanStage implements OceanUpStage {
                 .businessStatus(businessStatus)
                 .afterSnapshot(JsonUtils.toJSONString(snapshot))
                 .errorCode(errorCode)
-                .errorMessageSafe(errorMessage == null ? null : errorMessage.substring(0, Math.min(errorMessage.length(), 200)))
+                .errorMessageSafe(OceanFailureReason.safe(errorMessage))
                 .sourceTable("maoche_robot_crawler_message_sync")
                 .sourcePk(String.valueOf(sync.getUiid()))
                 .eventTime(sync.getWxTime())
-                .idempotencyKey("parse-stage:" + robotMsgId + ":" + eventType + ":" + businessStatus + ":" + sync.getUiid())
+                .idempotencyKey("parse-stage:" + robotMsgId + ":" + eventType + ":" + businessStatus + ":" + sync.getUiid() + ":" + context.getMonitorAttemptId())
                 .build());
     }
 

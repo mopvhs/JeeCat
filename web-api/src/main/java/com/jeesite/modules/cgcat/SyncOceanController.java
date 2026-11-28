@@ -24,6 +24,7 @@ import com.jeesite.modules.cat.service.cg.third.WechatRobotAdapter;
 import com.jeesite.modules.cat.service.es.OceanEsService;
 import com.jeesite.modules.cat.service.message.QyWeiXinService;
 import com.jeesite.modules.cat.service.monitor.OceanMonitorReporter;
+import com.jeesite.modules.cat.service.monitor.OceanFailureReason;
 import com.jeesite.modules.cat.service.stage.cg.ocean.AbstraOceanStage;
 import com.jeesite.modules.cat.service.stage.cg.ocean.helper.OceanContentHelper;
 import com.jeesite.modules.cat.service.stage.cg.ocean.helper.OceanMonitorHelper;
@@ -409,7 +410,7 @@ public class SyncOceanController {
                     snapshot.put("exception", e.getClass().getSimpleName());
                     recordAiCallbackEvent(callbackMessageIds, callbackRelationId,
                             "FAILED", "AI_CALLBACK_FAILED", "AI_CALLBACK_EXCEPTION",
-                            e.getClass().getSimpleName(), aiMessageInfo.getTaskId(), null, null, snapshot);
+                            OceanFailureReason.exception(e), aiMessageInfo.getTaskId(), null, null, snapshot);
                 }
             }
         });
@@ -444,7 +445,9 @@ public class SyncOceanController {
                     || aiMessage.getAiContent().contains("审核未通过")) {
                 analysis = false;
                 rejectedMsgIds.add(aiMessage.getMsgId());
-                rejectionReasons.add("AI 判定静默或审核未通过");
+                // 保留 AI 明确返回的审核说明，不把正常改写文案当作拒绝原因。
+                rejectionReasons.add("消息 " + aiMessage.getMsgId() + "："
+                        + OceanFailureReason.safe(aiMessage.getAiContent()));
             }
         }
 

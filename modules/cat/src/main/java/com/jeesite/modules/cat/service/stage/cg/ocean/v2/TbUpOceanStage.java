@@ -36,6 +36,7 @@ import com.jeesite.modules.cat.service.cg.third.tb.dto.CommandResponseV2;
 import com.jeesite.modules.cat.service.cg.third.tb.dto.GeneralConvertResp;
 import com.jeesite.modules.cat.service.es.dto.MaocheMessageSyncIndex;
 import com.jeesite.modules.cat.service.message.DingDingService;
+import com.jeesite.modules.cat.service.monitor.OceanFailureReason;
 import com.jeesite.modules.cat.service.stage.cg.ocean.OceanContext;
 import com.jeesite.modules.cat.service.stage.cg.ocean.exception.QueryThirdApiException;
 import com.jeesite.modules.cat.service.toolbox.CommandService;
@@ -126,6 +127,7 @@ public class TbUpOceanStage extends AbstraUpOceanStage {
         Map<String, GeneralConvertResp> productMap = new HashMap<>();
         Map<String, Object> apiErrorMap = new HashMap<>();
         boolean hasFailed = false;
+        List<String> failureReasons = new ArrayList<>();
         try {
             for (ShortUrlDetail urlDetail : shortUrlDetails) {
                 long startTime = System.currentTimeMillis();
@@ -141,6 +143,14 @@ public class TbUpOceanStage extends AbstraUpOceanStage {
                 long left = System.currentTimeMillis() - startTime;
                 if (!Result.isOK(response)) {
                     hasFailed = true;
+                    String reason = response == null ? "淘宝转链接口未返回结果"
+                            : response.isSuccess() ? "淘宝转链接口返回成功，但商品数据为空"
+                            : "淘宝转链接口失败（code=" + response.getCode() + "）："
+                                    + (StringUtils.isBlank(response.getMessage()) ? "上游未提供原因" : response.getMessage());
+                    reason = OceanFailureReason.safe(reason);
+                    failureReasons.add(reason);
+                    urlDetail.setErrorMsg(reason);
+                    commandContext.addErrors(reason);
                     apiErrorMap.put(searchUrl, response);
                     urlDetail.addExchangeLog("查询淘宝口令失败:" + JsonUtils.toJSONString(response));
                 } else {
@@ -155,13 +165,27 @@ public class TbUpOceanStage extends AbstraUpOceanStage {
             }
 
         } catch (Exception e) {
-
+            // 不能吞掉异常，否则部分商品成功时会把整单误记为解析成功。
+            hasFailed = true;
+            String reason = "淘宝转链异常：" + OceanFailureReason.exception(e);
+            failureReasons.add(reason);
+            commandContext.addErrors(reason);
+            apiErrorMap.put("exception", reason);
+            log.warn("淘宝转链失败 syncId:{}", syncDO.getUiid(), e);
         }
         syncDO.addCommandContext(commandContext);
         syncDO.addApiError(apiErrorMap);
 
         if (MapUtils.isEmpty(productMap) || hasFailed) {
-            throw new QueryThirdApiException(QueryThirdApiException.QUERY_FAIL, "查询淘宝api失败");
+            if (failureReasons.isEmpty() && CollectionUtils.isNotEmpty(commandContext.getErrors())) {
+                failureReasons.addAll(commandContext.getErrors());
+            }
+            if (failureReasons.isEmpty()) {
+                failureReasons.add(CollectionUtils.isEmpty(shortUrlDetails)
+                        ? "未匹配到可解析的淘宝口令或链接" : "淘宝接口未返回可用商品数据");
+            }
+            String reason = failureReasons.stream().distinct().collect(Collectors.joining("；"));
+            throw new QueryThirdApiException(QueryThirdApiException.QUERY_FAIL, OceanFailureReason.safe(reason));
         }
 
         context.setTbProductMap(productMap);
@@ -433,6 +457,7 @@ public class TbUpOceanStage extends AbstraUpOceanStage {
                             errorMsg = "代理获取 " + line + " 的原始url为空";
                         }
                     } catch (Exception e) {
+                        errorMsg = "淘宝中间页链接解析失败：" + OceanFailureReason.exception(e);
                         log.error("middlePageContent 解析链接url失败 {}", realUrl, e);
                     }
                 } else {
@@ -489,6 +514,10 @@ public class TbUpOceanStage extends AbstraUpOceanStage {
                                                     } else {
                                                         builder.append(realUrl);
                                                     }
+                                                } else {
+                                                    errorMsg = response == null ? "淘宝中间页口令接口未返回结果"
+                                                            : "淘宝中间页口令转换失败（code=" + response.getCode() + "）："
+                                                                    + OceanFailureReason.safe(response.getMessage());
                                                 }
 
                                                 DingDingService.sendParseDingDingMsg("tb redirectUrl {}, \ntklRichText {}, \n转链后 tbProduct:{}", realUrl, tklRichText, tbkPwd);

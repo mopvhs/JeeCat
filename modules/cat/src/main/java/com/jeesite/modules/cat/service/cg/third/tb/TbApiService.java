@@ -6,6 +6,7 @@ import com.jeesite.common.lang.StringUtils;
 import com.jeesite.common.web.Result;
 import com.jeesite.modules.cat.common.MtxHttpClientUtils;
 import com.jeesite.modules.cat.service.cg.CgUnionProductService;
+import com.jeesite.modules.cat.service.monitor.OceanFailureReason;
 import com.jeesite.modules.cat.service.cg.third.tb.dto.CommandResponse;
 import com.jeesite.modules.cat.service.cg.third.tb.dto.CommandResponseV2;
 import com.jeesite.modules.cat.service.cg.third.tb.dto.GeneralConvertResp;
@@ -172,8 +173,7 @@ public class TbApiService {
 
         // https://www.veapi.cn/apidoc/taobaolianmeng/283
         CloseableHttpClient httpClient = MtxHttpClientUtils.getHttpsClient();
-        String res = "";
-        String errorMsg = "查询失败";
+        String errorMsg = "淘宝转链接口未返回有效 JSON 对象";
         try {
             extraMap = Optional.ofNullable(extraMap).orElse(new HashMap<>());
             String encode = URLEncoder.encode(content, StandardCharsets.UTF_8);
@@ -195,23 +195,39 @@ public class TbApiService {
             builder.setConfig(configBuilder);
             builder.setUri(url);
 
-            CloseableHttpResponse response = httpClient.execute(builder.build());
-            HttpEntity entity = response.getEntity();
-            String resp = EntityUtils.toString(entity, "UTF-8");
+            String resp;
+            // 明确区分 HTTP、空响应和业务拒绝，不将错误正文带入诊断。
+            try (CloseableHttpResponse response = httpClient.execute(builder.build())) {
+                int status = response.getStatusLine().getStatusCode();
+                if (status < 200 || status >= 300) {
+                    return Result.ERROR(status, "淘宝转链接口 HTTP " + status);
+                }
+                HttpEntity entity = response.getEntity();
+                if (entity == null) {
+                    return Result.ERROR(500, "淘宝转链接口响应体为空");
+                }
+                resp = EntityUtils.toString(entity, "UTF-8");
+            }
+            if (StringUtils.isBlank(resp)) {
+                return Result.ERROR(500, "淘宝转链接口响应体为空");
+            }
             // {"msg":"产品或活动转链失败，请检查参数。淘口令无效或超过有效期了","data":{},"error":"15","request_id":"3mR4Ew6","trans_type":0}
             JSONObject jsonObject = JSONObject.parseObject(resp);
             if (jsonObject != null) {
                 int error = NumberUtils.toInt(jsonObject.getString("error"), -1);
                 if (error != 0) {
-                    return Result.ERROR(error, jsonObject.getString("msg"));
+                    return Result.ERROR(error, OceanFailureReason.safe(jsonObject.getString("msg")));
                 }
 
                 // 是否有券：1该产品有优惠券，2该产品无券,0表示当前为非商品（比如店铺转链或会场转链）【说明】本字段值1或2决定了下面coupon_short_url或coupon_long_url二合一链接，还是cps_short_url 或 cps_long_url直跳详情页的链接，您要用哪一个链接跳转。
                 Integer result = jsonObject.getInteger("result");
                 GeneralConvertResp data = jsonObject.getObject("data", GeneralConvertResp.class);
+                if (data == null) {
+                    return Result.ERROR(500, "淘宝转链接口返回成功，但缺少 data 商品数据");
+                }
 
                 String tbkPwd = data.getCouponShortTpwd();
-                if (result == 2) {
+                if (Integer.valueOf(2).equals(result)) {
                     tbkPwd = data.getCpsShortTpwd();
                 }
                 if (StringUtils.isBlank(tbkPwd)) {
@@ -232,7 +248,8 @@ public class TbApiService {
                 return Result.OK(data);
             }
         } catch (Exception e) {
-            log.error("getAuthUrl 获取授权地址失败", e);
+            log.error("淘宝通用转链接口调用失败", e);
+            errorMsg = "淘宝转链接口异常：" + OceanFailureReason.exception(e);
         }
 
         return Result.ERROR(500, errorMsg);
