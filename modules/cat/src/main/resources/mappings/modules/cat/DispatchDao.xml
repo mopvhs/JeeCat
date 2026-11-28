@@ -1,0 +1,449 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.jeesite.modules.cat.dao.DispatchDao">
+    <!-- 显式读取文本为 String，避免不同 JDBC 驱动返回 Clob 对象。 -->
+    <resultMap id="messageRow" type="java.util.LinkedHashMap" autoMapping="true">
+        <result column="content" property="content" javaType="java.lang.String"
+                typeHandler="org.apache.ibatis.type.StringTypeHandler"/>
+    </resultMap>
+    <resultMap id="claimedDeliveryRow" type="com.jeesite.modules.cat.entity.DispatchRows$Delivery" autoMapping="true">
+        <result column="content" property="content" javaType="java.lang.String"
+                typeHandler="org.apache.ibatis.type.StringTypeHandler"/>
+    </resultMap>
+    <resultMap id="attemptRow" type="com.jeesite.modules.cat.entity.DispatchRows$Attempt" autoMapping="true">
+        <result column="message" property="message" javaType="java.lang.String"
+                typeHandler="org.apache.ibatis.type.StringTypeHandler"/>
+        <result column="response_summary" property="response_summary" javaType="java.lang.String"
+                typeHandler="org.apache.ibatis.type.StringTypeHandler"/>
+    </resultMap>
+    <!-- 锁定当前用户可见的任务；管理员可包含系统自动任务。 -->
+    <select useCache="false" flushCache="true" id="lockOwnedTask" resultType="com.jeesite.modules.cat.entity.DispatchRows$Task">
+
+        select *
+        from maoche_dispatch_task
+        where id=#{id}
+          and (actor_id=#{actor}
+               <if test="includeSystem">or actor_id='dispatch-test'</if>)
+        for update
+    </select>
+    <!-- 插入草稿任务。 -->
+    <insert id="insertDraft">
+        insert into maoche_dispatch_task(actor_id,
+            name,
+            account_key,
+            status)
+        values(#{actorId},
+            #{name},
+            #{accountKey},'DRAFT')
+    </insert>
+    <!-- 读取当前连接刚插入的任务主键。 -->
+    <select useCache="false" flushCache="true" id="lastInsertedTaskId" resultType="java.lang.Long">
+
+        select last_insert_id()
+    </select>
+    <!-- 更新草稿内容。 -->
+    <update id="updateDraft">
+        update maoche_dispatch_task
+        set name=#{name},
+            account_key=#{accountKey}
+        where id=#{iid}
+    </update>
+    <!-- 删除任务消息快照。 -->
+    <delete id="deleteMessages">
+        delete
+        from maoche_dispatch_message
+        where task_id=#{taskId}
+    </delete>
+    <!-- 删除任务接收人快照。 -->
+    <delete id="deleteRecipients">
+        delete
+        from maoche_dispatch_recipient
+        where task_id=#{taskId}
+    </delete>
+    <!-- 记录发送账号快照。 -->
+    <update id="updateSender">
+        update maoche_dispatch_task
+        set wecom_id=#{wecomId}
+        where id=#{id}
+    </update>
+    <!-- 插入顺序消息快照。 -->
+    <insert id="insertMessage">
+        insert into maoche_dispatch_message(task_id,seq,type,content)
+        values(#{taskId},#{seq},#{type},#{content})
+    </insert>
+    <!-- 插入顺序接收人快照。 -->
+    <insert id="insertRecipient">
+        insert into maoche_dispatch_recipient(task_id,
+            seq,
+            recipient_key,
+            name,
+            type,
+            conv_id)
+        values(#{taskId},
+            #{seq},
+            #{recipientKey},
+            #{name},
+            #{type},
+            #{convId})
+    </insert>
+    <!-- 复制任务为新草稿。 -->
+    <insert id="copyDraft">
+        insert into maoche_dispatch_task(actor_id,
+            name,
+            account_key,
+            wecom_id,
+            status)
+        select actor_id,
+            name,
+            account_key,
+            wecom_id,'DRAFT'
+        from maoche_dispatch_task
+        where id=#{id}
+    </insert>
+    <!-- 复制消息到新任务。 -->
+    <insert id="copyMessages">
+        insert into maoche_dispatch_message(task_id,
+            seq,
+            type,
+            content)
+        select #{copyId},
+            seq,
+            type,
+            content
+        from maoche_dispatch_message
+        where task_id=#{taskId}
+    </insert>
+    <!-- 复制接收人到新任务。 -->
+    <insert id="copyRecipients">
+        insert into maoche_dispatch_recipient(task_id,
+            seq,
+            recipient_key,
+            name,
+            type,
+            conv_id)
+        select #{copyId},
+            seq,
+            recipient_key,
+            name,
+            type,
+            conv_id
+        from maoche_dispatch_recipient
+        where task_id=#{taskId}
+    </insert>
+    <!-- 读取启动前需校验的接收人。 -->
+    <select useCache="false" flushCache="true" id="findRecipients" resultType="com.jeesite.modules.cat.entity.DispatchRows$Recipient">
+
+        select *
+        from maoche_dispatch_recipient
+        where task_id=#{taskId}
+    </select>
+    <!-- 生成消息与接收人组合的待发送投递。 -->
+    <insert id="createDeliveries">
+        insert into maoche_dispatch_delivery(task_id,
+            message_id,
+            recipient_id,
+            seq,
+            status)
+        select m.task_id,
+            m.id,
+            r.id,
+            r.seq*100+m.seq,'PENDING'
+        from maoche_dispatch_message m
+        join maoche_dispatch_recipient r on r.task_id=m.task_id
+        where m.task_id=#{taskId}
+    </insert>
+    <!-- 统计阻止恢复的未决投递。 -->
+    <select useCache="false" flushCache="true" id="countUnresolvedDeliveries" resultType="java.lang.Long">
+
+        select count(*)
+        from maoche_dispatch_delivery
+        where task_id=#{taskId} and status in ('UNKNOWN','SENDING')
+    </select>
+    <!-- 取消尚未发送的投递。 -->
+    <update id="cancelPendingDeliveries">
+        update maoche_dispatch_delivery
+        set status='CANCELLED'
+        where task_id=#{taskId} and status='PENDING'
+    </update>
+    <!-- 迁移任务状态。 -->
+    <update id="updateTaskStatus">
+        update maoche_dispatch_task
+        set status=#{status}
+        where id=#{id}
+    </update>
+    <!-- 分页查询当前用户任务，按账号主键一并读取下次发送时间，避免逐任务查询。 -->
+    <select useCache="false" flushCache="true" id="findActorTasks" resultType="com.jeesite.modules.cat.entity.DispatchRows$Task">
+
+        select t.*, a.next_at
+        from maoche_dispatch_task t
+        left join maoche_dispatch_account a on a.account_key=t.wecom_id
+        where t.actor_id=#{actor}
+          <if test="includeSystem">or t.actor_id='dispatch-test'</if>
+        order by t.id desc
+        limit #{limit} offset #{offset}
+    </select>
+    <!-- 统计当前用户可见任务总数。 -->
+    <select useCache="false" flushCache="true" id="countActorTasks" resultType="java.lang.Long">
+        select count(*)
+        from maoche_dispatch_task
+        where actor_id=#{actor}
+          <if test="includeSystem">or actor_id='dispatch-test'</if>
+    </select>
+    <!-- 仅聚合当前页任务；左连接保证尚无投递的草稿也返回零进度。 -->
+    <select useCache="false" flushCache="true" id="deliveryProgressByTaskIds" resultType="com.jeesite.modules.cat.entity.DispatchRows$Progress">
+        select t.id task_id,
+            count(d.id) total,
+            coalesce(sum(d.status='ACCEPTED'),0) accepted,
+            coalesce(sum(d.status='FAILED'),0) failed,
+            coalesce(sum(d.status='UNKNOWN'),0) unknown,
+            coalesce(sum(d.status='PENDING'),0) pending,
+            coalesce(sum(d.status='SENDING'),0) sending,
+            min(case when d.status in ('PENDING','SENDING') then d.seq end) current_seq
+        from maoche_dispatch_task t
+        left join maoche_dispatch_delivery d on d.task_id=t.id
+        where t.id in
+        <foreach collection="taskIds" item="taskId" open="(" separator="," close=")">
+            #{taskId}
+        </foreach>
+        group by t.id
+    </select>
+    <!-- 按任务和接收人分组，存在待处理、发送中或不确定投递时不计为已处理。 -->
+    <select useCache="false" flushCache="true" id="countProcessedRecipientsByTaskIds" resultType="map">
+        select r.task_id, count(*) recipients_processed
+        from (
+            select task_id, recipient_id
+            from maoche_dispatch_delivery
+            where task_id in
+            <foreach collection="taskIds" item="taskId" open="(" separator="," close=")">
+                #{taskId}
+            </foreach>
+            group by task_id, recipient_id
+            having sum(status in ('PENDING','SENDING','UNKNOWN'))=0
+        ) r
+        group by r.task_id
+    </select>
+    <!-- 统计投递进度及当前序号。 -->
+    <select useCache="false" flushCache="true" id="deliveryProgress" resultType="com.jeesite.modules.cat.entity.DispatchRows$Progress">
+
+        select count(*) total,
+            coalesce(sum(status='ACCEPTED'),0) accepted,
+            coalesce(sum(status='FAILED'),0) failed,
+            coalesce(sum(status='UNKNOWN'),0) unknown,
+            coalesce(sum(status='PENDING'),0) pending,
+            coalesce(sum(status='SENDING'),0) sending,
+            min(case when status in ('PENDING','SENDING') then seq end) current_seq
+        from maoche_dispatch_delivery
+        where task_id=#{taskId}
+    </select>
+    <!-- 统计全部投递已结束的接收人。 -->
+    <select useCache="false" flushCache="true" id="countProcessedRecipients" resultType="java.lang.Long">
+
+        select count(*)
+        from (select recipient_id
+        from maoche_dispatch_delivery
+        where task_id=#{taskId}
+        group by recipient_id
+        having sum(status in ('PENDING','SENDING','UNKNOWN'))=0) r
+    </select>
+    <!-- 查询账号下次发送时间。 -->
+    <select useCache="false" flushCache="true" id="findAccountSchedule" resultType="map">
+
+        select next_at, switch_next_at, task_id
+        from maoche_dispatch_account
+        where account_key=#{accountKey}
+    </select>
+    <!-- 分页查询消息快照。 -->
+    <select useCache="false" flushCache="true" id="pageMessages" resultMap="messageRow">
+
+        select *
+        from maoche_dispatch_message
+        where task_id=#{taskId}
+        order by id
+        limit #{limit} offset #{offset}
+    </select>
+    <!-- 分页查询接收人快照。 -->
+    <select useCache="false" flushCache="true" id="pageRecipients" resultType="com.jeesite.modules.cat.entity.DispatchRows$Recipient">
+
+        select *
+        from maoche_dispatch_recipient
+        where task_id=#{taskId}
+        order by id
+        limit #{limit} offset #{offset}
+    </select>
+    <!-- 分页查询投递记录。 -->
+    <select useCache="false" flushCache="true" id="pageDeliveries" resultType="com.jeesite.modules.cat.entity.DispatchRows$Delivery">
+
+        select *
+        from maoche_dispatch_delivery
+        where task_id=#{taskId}
+        order by id
+        limit #{limit} offset #{offset}
+    </select>
+    <!-- 分页查询发送尝试。 -->
+    <select useCache="false" flushCache="true" id="pageAttempts" resultMap="attemptRow">
+
+        select *
+        from maoche_dispatch_attempt
+        where task_id=#{taskId}
+        order by id
+        limit #{limit} offset #{offset}
+    </select>
+    <!-- 幂等初始化账号锁记录。 -->
+    <insert id="ensureAccount">
+        insert ignore into maoche_dispatch_account(account_key,next_at)
+        values(#{accountKey},0)
+    </insert>
+    <!-- 锁定账号以串行认领和完成。 -->
+    <select useCache="false" flushCache="true" id="lockAccount" resultType="com.jeesite.modules.cat.entity.DispatchRows$Account">
+
+        select *
+        from maoche_dispatch_account
+        where account_key=#{accountKey} for update
+    </select>
+    <!-- 读取数据库毫秒时间。 -->
+    <select useCache="false" flushCache="true" id="databaseTimeMillis" resultType="java.lang.Long">
+
+        select unix_timestamp(current_timestamp(3))*1000.0
+    </select>
+    <!-- 仅暂停运行中任务。 -->
+    <update id="pauseRunningTask">
+        update maoche_dispatch_task
+        set status='PAUSED'
+        where id=#{id} and status='RUNNING'
+    </update>
+    <!-- 隔离超时发送中的投递。 -->
+    <update id="markSendingUnknown">
+        update maoche_dispatch_delivery
+        set status='UNKNOWN'
+        where id=#{id} and status='SENDING'
+    </update>
+    <!-- 结束超时尝试并记录人工核对提示。 -->
+    <update id="abandonAttempt">
+        update maoche_dispatch_attempt
+        set finished_at=current_timestamp(3),
+            duration_ms=timestampdiff(microsecond,
+            created_at,
+            current_timestamp(3))/1000,
+            outcome='UNKNOWN',
+            message='Claim abandoned or timed out; manual reconciliation required'
+        where token=#{token} and outcome='SENDING'
+    </update>
+    <!-- 锁定账号最早的运行任务。 -->
+    <select useCache="false" flushCache="true" id="lockFirstRunningTask" resultType="com.jeesite.modules.cat.entity.DispatchRows$Task">
+
+        select *
+        from maoche_dispatch_task
+        where account_key=#{accountKey} and status='RUNNING'
+        order by id
+        limit 1 for update
+    </select>
+    <!-- 手动发送只锁定当前用户指定任务，不扫描其他任务。 -->
+    <select useCache="false" flushCache="true" id="lockRunningTestTask" resultType="com.jeesite.modules.cat.entity.DispatchRows$Task">
+        select * from maoche_dispatch_task
+        where account_key=#{accountKey} and id=#{taskId} and actor_id=#{actor}
+            and status='RUNNING' for update
+    </select>
+    <!-- 暂停账号快照失效的任务。 -->
+    <update id="pauseTask">
+        update maoche_dispatch_task
+        set status='PAUSED'
+        where id=#{id}
+    </update>
+    <!-- 锁定最早待发送投递并读取发送内容。 -->
+    <select useCache="false" flushCache="true" id="lockFirstPendingDelivery" resultMap="claimedDeliveryRow">
+
+        select d.*,
+            m.type,
+            m.content,
+            r.conv_id
+        from maoche_dispatch_delivery d
+        join maoche_dispatch_message m on m.id=d.message_id
+        join maoche_dispatch_recipient r on r.id=d.recipient_id
+        where d.task_id=#{taskId} and d.status='PENDING'
+        order by d.seq
+        limit 1 for update
+    </select>
+    <!-- 结束没有待发送投递的任务。 -->
+    <update id="completeTask">
+        update maoche_dispatch_task
+        set status='COMPLETED'
+        where id=#{id}
+    </update>
+    <!-- 将待发送投递原子认领为发送中。 -->
+    <update id="claimDelivery">
+        update maoche_dispatch_delivery
+        set status='SENDING',token=#{token}
+        where id=#{id} and status='PENDING'
+    </update>
+    <!-- 记录账号认领令牌及时间。 -->
+    <update id="claimAccount">
+        update maoche_dispatch_account
+        set token=#{token},
+            claimed_at=#{claimedAt},
+            task_id=#{taskId},
+            delivery_id=#{deliveryId}
+        where account_key=#{accountKey}
+    </update>
+    <!-- 记录发送尝试。 -->
+    <insert id="insertAttempt">
+        insert into maoche_dispatch_attempt(task_id,delivery_id,token,outcome)
+        values(#{taskId},#{deliveryId},#{token},'SENDING')
+    </insert>
+    <!-- 锁定发送完成对应任务。 -->
+    <select useCache="false" flushCache="true" id="lockTask" resultType="com.jeesite.modules.cat.entity.DispatchRows$Task">
+
+        select *
+        from maoche_dispatch_task
+        where id=#{id} for update
+    </select>
+    <!-- 读取投递状态以拒绝迟到结果。 -->
+    <select useCache="false" flushCache="true" id="findDeliveryStatus" resultType="java.lang.String">
+
+        select status
+        from maoche_dispatch_delivery
+        where id=#{id}
+    </select>
+    <!-- 保存发送尝试的远端结果。 -->
+    <update id="finishAttempt">
+        update maoche_dispatch_attempt
+        set finished_at=current_timestamp(3),
+            duration_ms=timestampdiff(microsecond,
+            created_at,
+            current_timestamp(3))/1000,
+            outcome=#{outcome},
+            remote_task_id=#{remoteTaskId},
+            code=#{code},
+            message=#{message},
+            response_summary=#{responseSummary}
+        where token=#{token} and outcome='SENDING'
+    </update>
+    <!-- 按令牌确认投递结果。 -->
+    <update id="finishDelivery">
+        update maoche_dispatch_delivery
+        set status=#{status}
+        where id=#{id} and token=#{token} and status in ('SENDING','UNKNOWN')
+    </update>
+    <!-- 查询下次投递接收人以选择间隔。 -->
+    <select useCache="false" flushCache="true" id="findNextRecipient" resultType="map">
+
+        select recipient_id
+        from maoche_dispatch_delivery
+        where task_id=#{taskId} and status='PENDING'
+        order by seq
+        limit 1
+    </select>
+    <!-- 按令牌释放账号并设置两类发送时间。 -->
+    <update id="releaseAccount">
+        update maoche_dispatch_account
+        set token=null,
+            next_at=unix_timestamp(current_timestamp(3))*1000.0+#{delay},
+            switch_next_at=unix_timestamp(current_timestamp(3))*1000.0+#{switchDelay}
+        where account_key=#{accountKey} and token=#{token}
+    </update>
+    <!-- 仅结束仍在运行的任务。 -->
+    <update id="completeRunningTask">
+        update maoche_dispatch_task
+        set status='COMPLETED'
+        where id=#{id} and status='RUNNING'
+    </update>
+</mapper>

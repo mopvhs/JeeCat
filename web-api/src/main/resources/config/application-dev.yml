@@ -95,9 +95,10 @@ jdbc:
   ds2:
     type: mysql
     driver: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://120.53.235.231:6607/maoche?useSSL=false&useUnicode=true&characterEncoding=utf-8&zeroDateTimeBehavior=CONVERT_TO_NULL&serverTimezone=Asia/Shanghai
+#    url: jdbc:mysql://120.53.235.231:6607/maoche?useSSL=false&useUnicode=true&characterEncoding=utf-8&zeroDateTimeBehavior=CONVERT_TO_NULL&serverTimezone=Asia/Shanghai
+    url: jdbc:mysql://sh-cdb-7ulfxtus.sql.tencentcdb.com:27983/maoche?useSSL=false&useUnicode=true&characterEncoding=utf-8&zeroDateTimeBehavior=CONVERT_TO_NULL&serverTimezone=Asia/Shanghai
     username: root
-    password: vXRXf#}4}Y}a8M)mfC]9
+    password: 4vqCz_bTo.b2Xh*.
     testSql: SELECT 1
     # 其它数据源支持密码加密
     encrypt:

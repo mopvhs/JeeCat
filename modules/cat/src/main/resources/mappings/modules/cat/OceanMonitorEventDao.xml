@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.jeesite.modules.cat.dao.OceanMonitorEventDao">
+
+    <insert id="batchInsert">
+        INSERT IGNORE INTO ocean_monitor_event
+        (trace_key, message_trace_id, order_trace_id, stage, event_type, business_status,
+         before_snapshot, after_snapshot, diff_snapshot, submit_content, callback_content, error_code, error_message_safe,
+         ai_task_id, dispatch_task_id, remote_task_id, source_table, source_pk,
+         event_time, observed_at, after_hash, idempotency_key)
+        VALUES
+        <foreach collection="events" item="event" separator=",">
+            (#{event.traceKey}, #{event.messageTraceId}, #{event.orderTraceId}, #{event.stage},
+             #{event.eventType}, #{event.businessStatus}, #{event.beforeSnapshot}, #{event.afterSnapshot},
+             #{event.diffSnapshot}, #{event.submitContent}, #{event.callbackContent}, #{event.errorCode}, #{event.errorMessageSafe}, #{event.aiTaskId},
+             #{event.dispatchTaskId}, #{event.remoteTaskId}, #{event.sourceTable}, #{event.sourcePk},
+             #{event.eventTime}, #{event.observedAt}, #{event.afterHash}, #{event.idempotencyKey})
+        </foreach>
+    </insert>
+
+    <select id="listTimeline" resultType="com.jeesite.modules.cat.entity.OceanMonitorEventDO">
+        SELECT id, trace_key, message_trace_id, order_trace_id, stage, event_type, business_status,
+               before_snapshot, after_snapshot, diff_snapshot, submit_content, callback_content, error_code, error_message_safe,
+               ai_task_id, dispatch_task_id, remote_task_id, source_table, source_pk,
+               event_time, observed_at, after_hash, idempotency_key
+        FROM ocean_monitor_event
+        <where>
+            <if test="traceKey != null and traceKey != ''">AND trace_key = #{traceKey}</if>
+            <if test="messageTraceId != null and messageTraceId != ''">AND message_trace_id = #{messageTraceId}</if>
+            <if test="orderTraceId != null and orderTraceId != ''">AND order_trace_id = #{orderTraceId}</if>
+        </where>
+        ORDER BY id ASC
+        LIMIT #{limit}
+    </select>
+
+    <select id="listTimelineByMessages" resultType="com.jeesite.modules.cat.entity.OceanMonitorEventDO">
+        SELECT id, trace_key, message_trace_id, order_trace_id, stage, event_type, business_status,
+               before_snapshot, after_snapshot, diff_snapshot, submit_content, callback_content, error_code, error_message_safe,
+               ai_task_id, dispatch_task_id, remote_task_id, source_table, source_pk,
+               event_time, observed_at, after_hash, idempotency_key
+        FROM ocean_monitor_event
+        <where>
+            <if test="traceKey != null and traceKey != ''">AND trace_key = #{traceKey}</if>
+            <if test="orderTraceId != null and orderTraceId != ''">
+                AND (order_trace_id = #{orderTraceId}
+                <if test="messageTraceIds != null and messageTraceIds.size() > 0">
+                    OR message_trace_id IN
+                    <foreach collection="messageTraceIds" item="messageTraceId" open="(" separator="," close=")">
+                        #{messageTraceId}
+                    </foreach>
+                </if>)
+            </if>
+            <if test="(orderTraceId == null or orderTraceId == '') and messageTraceIds != null and messageTraceIds.size() > 0">
+                AND message_trace_id IN
+                <foreach collection="messageTraceIds" item="messageTraceId" open="(" separator="," close=")">
+                    #{messageTraceId}
+                </foreach>
+            </if>
+        </where>
+        ORDER BY id ASC
+        LIMIT #{limit}
+    </select>
+</mapper>

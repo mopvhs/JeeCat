@@ -17,6 +17,7 @@ import org.springframework.stereotype.Component;
 
 import javax.annotation.Resource;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -53,6 +54,10 @@ public class DingDanXiaApiService {
 
         String couponUlr = null;
         Result<String> bestCouponUrl = getBestCouponUrl(apiKey, materialId, positionId);
+        // HTTP/网络失败或错误页面必须立即终止；普通业务失败、无券仍允许无券推广转链。
+        if (bestCouponUrl.getCode() == FlameHttpService.UPSTREAM_FAILURE_CODE) {
+            return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, bestCouponUrl.getMessage());
+        }
         if (Result.isOK(bestCouponUrl)) {
             couponUlr = bestCouponUrl.getResult();
         }
@@ -85,6 +90,10 @@ public class DingDanXiaApiService {
      */
     public Result<JdUnionIdPromotion> doGetJdByUnionidPromotion(String apiKey, String materialId, long unionId, long positionId, String couponUrl, Integer sceneId, boolean failRetry) {
 
+        // 即使调用方遗漏校验，也不把错误页面当推广物料发送；合法 URL、商品 ID 的业务规则不变。
+        if (isMarkupContent(materialId)) {
+            return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, "推广物料为 HTML 等无效页面");
+        }
         if (sceneId == null) {
             sceneId = getSceneId(materialId);
         }
@@ -98,15 +107,19 @@ public class DingDanXiaApiService {
                 url = url + "&couponUrl=" + cl;
             }
 
-            String s = FlameHttpService.doGet(url);
-            // {"code":-1,"msg":"数据返回失败【materialId链接无法识别】","data":[]}
-            if (StringUtils.isBlank(s)) {
-                return Result.ERROR(500, "转换失败");
+            Result<String> httpResult = FlameHttpService.doGetChecked(url);
+            if (!Result.isOK(httpResult)) {
+                return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, httpResult.getMessage());
+            }
+            String s = httpResult.getResult();
+            // 部分网关返回 HTTP 200 错误页，必须在 JSON 解析和 sceneId 业务重试之前拦截。
+            if (isMarkupContent(s)) {
+                return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, "推广接口返回 HTML 等无效页面");
             }
             try {
                 JSONObject jsonObject = JSONObject.parseObject(s);
                 if (jsonObject == null) {
-                    return Result.ERROR(500, "转换失败");
+                    return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, "推广接口未返回有效的 JSON 对象");
                 }
 
                 int code = Optional.ofNullable(jsonObject.getInteger("code")).orElse(-1);
@@ -127,13 +140,27 @@ public class DingDanXiaApiService {
 
                 return Result.OK(data);
             } catch (Exception e) {
-                log.error("转换异常! materialId:{}", materialId, e);
+                // 解析异常可能带有整份响应，使用短错误终止，不输出堆栈或进入业务重试。
+                return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, "推广接口返回无效的 JSON 数据");
             }
         } catch (Exception e) {
-            log.error("转换异常!! materialId:{}", materialId, e);
+            return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, "推广接口请求构建失败：" + e.getClass().getSimpleName());
         }
+    }
 
-        return Result.ERROR(500, "转换失败");
+    /**
+     * 识别 HTML/XML 等页面正文，避免网关错误页进入搜索参数或 JSON 解析。
+     * 仅检查去除空白及 UTF-8 BOM 后的起始标记，不误判 JSON 字符串内部合法的 HTML 内容。
+     */
+    private boolean isMarkupContent(String content) {
+        if (StringUtils.isBlank(content)) {
+            return false;
+        }
+        String value = content.stripLeading();
+        if (value.startsWith("\uFEFF")) {
+            value = value.substring(1).stripLeading();
+        }
+        return value.startsWith("<");
     }
 
     private int getSceneId(String materialId) {
@@ -155,19 +182,29 @@ public class DingDanXiaApiService {
      */
     public Result<String> getBestCouponUrl(String apiKey, String keyword, long positionId) {
 
+        // 错误页没有搜索价值，不能通过编码后继续发送给订单侠。
+        if (isMarkupContent(keyword)) {
+            return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, "查询内容为 HTML 等无效页面");
+        }
         String url = "http://api.tbk.dingdanxia.com/jd/query_goods?apikey=%s&keyword=%s&pid=%d";
 
         try {
-            url = String.format(url, apiKey, keyword, positionId);
-            String s = FlameHttpService.doGet(url);
-            // {"code":-1,"msg":"数据返回失败【materialId链接无法识别】","data":[]}
-            if (StringUtils.isBlank(s)) {
-                return Result.ERROR(500, "转换失败");
+            // 只编码 keyword 的参数值，保留参数分隔符；空格、中文和链接中的 & 不再破坏请求 URI。
+            String encodedKeyword = URLEncoder.encode(String.valueOf(keyword), StandardCharsets.UTF_8);
+            url = String.format(url, apiKey, encodedKeyword, positionId);
+            Result<String> httpResult = FlameHttpService.doGetChecked(url);
+            if (!Result.isOK(httpResult)) {
+                return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, httpResult.getMessage());
+            }
+            String s = httpResult.getResult();
+            // 200 状态并不能保证返回业务 JSON；错误页面不解析、不记录正文，也不继续推广请求。
+            if (isMarkupContent(s)) {
+                return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, "优惠券接口返回 HTML 等无效页面");
             }
             try {
                 JSONObject jsonObject = JSONObject.parseObject(s);
                 if (jsonObject == null) {
-                    return Result.ERROR(500, "转换失败");
+                    return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, "优惠券接口未返回有效的 JSON 对象");
                 }
                 int code = Optional.ofNullable(jsonObject.getInteger("code")).orElse(-1);
                 String msg = jsonObject.getString("msg");
@@ -212,13 +249,12 @@ public class DingDanXiaApiService {
 
                 return Result.OK(couponUrl);
             } catch (Exception e) {
-                log.error("转换异常! keyword:{}", keyword, e);
+                // 解析异常可能带有整份响应，使用短错误终止，不输出堆栈或进入业务重试。
+                return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, "优惠券接口返回无效的 JSON 数据");
             }
         } catch (Exception e) {
-            log.error("转换异常!! keyword:{}", keyword, e);
+            return Result.ERROR(FlameHttpService.UPSTREAM_FAILURE_CODE, "优惠券接口请求构建失败：" + e.getClass().getSimpleName());
         }
-
-        return Result.ERROR(500, "转换失败");
     }
 
     /**

@@ -14,6 +14,7 @@ import com.jeesite.modules.cat.enums.OceanStatusEnum;
 import com.jeesite.modules.cat.es.config.model.ElasticSearchData;
 import com.jeesite.modules.cat.model.CatProductBucketTO;
 import com.jeesite.modules.cat.model.ocean.OceanMessageCondition;
+import com.jeesite.modules.cat.service.FlameHttpService;
 import com.jeesite.modules.cat.service.MaocheAlimamaUnionProductService;
 import com.jeesite.modules.cat.service.MaocheRobotCrawlerMessageProductService;
 import com.jeesite.modules.cat.service.MaocheRobotCrawlerMessageSyncService;
@@ -111,6 +112,23 @@ public class JdUpOceanStage extends AbstraUpOceanStage {
 
         Result<CommandDTO> doDwz = commandService.doDwz(command);
         if (doDwz == null || !doDwz.isSuccess()) {
+            if (doDwz != null && doDwz.getCode() == FlameHttpService.UPSTREAM_FAILURE_CODE) {
+                // 20012 已由严格 HTTP/解析层收敛为短错误，不再触发公海流程的整单递归重试。
+                // 先写入 remarks，后续统一失败落库会同时保存该原因及 CommandContext 中的转链详情。
+                // 优先取独立错误原因，避免结果中的长原始 URL 占满摘要，截掉真正的失败原因。
+                String errorMessage = CollectionUtils.isNotEmpty(command.getErrors())
+                        ? command.getErrors().get(command.getErrors().size() - 1) : doDwz.getMessage();
+                if (StringUtils.isBlank(errorMessage)) {
+                    errorMessage = "上游请求失败，停止转链";
+                }
+                if (errorMessage.length() > 200) {
+                    errorMessage = errorMessage.substring(0, 200);
+                }
+                Map<String, Object> apiError = new HashMap<>();
+                apiError.put("url", errorMessage);
+                messageSync.addApiError(apiError);
+                throw new QueryThirdApiException(QueryThirdApiException.QUERY_FAIL_NO_RETRY, errorMessage);
+            }
             throw new QueryThirdApiException(QueryThirdApiException.QUERY_FAIL, "转换异常");
         }
 

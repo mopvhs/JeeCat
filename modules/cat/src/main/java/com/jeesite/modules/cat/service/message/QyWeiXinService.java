@@ -1,151 +1,116 @@
 package com.jeesite.modules.cat.service.message;
 
-import com.alibaba.fastjson.JSONObject;
-import com.jeesite.common.codec.Md5Utils;
 import com.jeesite.common.lang.StringUtils;
-import com.jeesite.common.utils.JsonUtils;
 import com.jeesite.common.web.Result;
-import com.jeesite.modules.cat.service.FlameHttpService;
+import com.jeesite.modules.cat.service.dispatch.DispatchProperties;
+import com.jeesite.modules.cat.service.dispatch.DispatchTestScheduler;
+import com.jeesite.modules.cat.service.dispatch.DraftRequest;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.io.FileUtils;
 import org.springframework.stereotype.Component;
 
 import javax.annotation.Resource;
-import java.io.File;
-import java.io.InputStream;
-import java.net.URL;
-import java.util.Base64;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
-/**
- * 企业微信消息服务
- * url https://developer.work.weixin.qq.com/document/path/99110
- */
+/** 企业微信图文发送入口：每个账号向自己的启用群创建任务，不同账号独立调度。 */
 @Slf4j
 @Component
 public class QyWeiXinService {
+    @Resource
+    private DispatchProperties dispatchProperties;
 
-    private static final String URL_FORMAT = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=%s";
+    @Resource
+    private DispatchTestScheduler dispatchTestScheduler;
 
-    public Result<String> sendText(String text, String webHook) {
-        if (StringUtils.isBlank(text) || StringUtils.isBlank(webHook)) {
-            return Result.ERROR(500, "参数不能为空");
-        }
-        // {
-        //    "msgtype": "text",
-        //    "text": {
-        //        "content": "广州今日天气：29度，大部分多云，降雨概率：60%",
-        //		"mentioned_list":["wangqing","@all"],
-        //		"mentioned_mobile_list":["13800001111","@all"]
-        //    }
-        //}
-
-        Map<String, Object> textMap = new HashMap<>();
-        textMap.put("content", text);
-
-
-        String url = String.format(URL_FORMAT, webHook);
-
-        Map<String, Object> params = new HashMap<>();
-        params.put("msgtype", "text");
-        params.put("text", textMap);
-        String doPost = FlameHttpService.doPost(url, JsonUtils.toJSONString(params));
-
-        return Result.OK(doPost);
+    /** 文本异步入队；成功仅代表已创建任务，不代表网关受理或送达。 */
+    public Result<String> sendText(String text) {
+        return sendMessages(Collections.singletonList(message("TEXT", text)));
     }
 
-    public Result<String> sendImage(String img, String webHook) {
-        if (StringUtils.isBlank(img) || StringUtils.isBlank(webHook)) {
-            return Result.ERROR(500, "参数不能为空");
+    /** 图片 URL 异步入队，由发单网关处理图片，不再本地下载和转 Base64。 */
+    public Result<String> sendImage(String img) {
+        return sendMessages(Collections.singletonList(message("IMAGE", img)));
+    }
+
+    /** 一组图文为每个账号创建一个任务，保持图片在前、文案在后的顺序。 */
+    public Result<String> sendImageText(String img, String text) {
+        List<DraftRequest.Message> messages = new ArrayList<>();
+        if (StringUtils.isNotBlank(img)) {
+            messages.add(message("IMAGE", img));
         }
-        // {
-        //    "msgtype": "image",
-        //    "image": {
-        //        "base64": "DATA",
-        //		"md5": "MD5"
-        //    }
-        //}
+        if (StringUtils.isNotBlank(text)) {
+            messages.add(message("TEXT", text));
+        }
+        return sendMessages(messages);
+    }
+
+    private DraftRequest.Message message(String type, String content) {
+        DraftRequest.Message message = new DraftRequest.Message();
+        message.setType(type);
+        message.setContent(content);
+        return message;
+    }
+
+    /** 为全部有启用群的账号批量建任务；跨账号并行，同账号遵守发送间隔。 */
+    public Result<String> sendMessages(List<DraftRequest.Message> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return Result.ERROR(500, "消息内容不能为空");
+        }
+        for (DraftRequest.Message message : messages) {
+            if (message == null || StringUtils.isBlank(message.getContent())
+                    || !("TEXT".equals(message.getType()) || "IMAGE".equals(message.getType()))) {
+                return Result.ERROR(500, "消息类型或内容无效");
+            }
+        }
+        if (!dispatchProperties.isEnabled()) {
+            return Result.ERROR(500, "发单服务未启用");
+        }
         try {
-            URL imgUrl = new URL(img);
-            InputStream inputStream = imgUrl.openStream();
-            byte[] imageBytes = inputStream.readAllBytes();
-            Map<String, Object> imageMap = new HashMap<>();
-            String base64String = Base64.getEncoder().encodeToString(imageBytes);
-
-            imageMap.put("base64", base64String);
-            imageMap.put("md5", Md5Utils.md5Image(img));
-
-            String url = String.format(URL_FORMAT, webHook);
-            // https://developer.work.weixin.qq.com/document/path/91770
-            Map<String, Object> params = new HashMap<>();
-            params.put("msgtype", "image");
-            params.put("image", imageMap);
-            String doPost = FlameHttpService.doPost(url, JsonUtils.toJSONString(params));
-
-            log.info("企微发图: param:{}, result:{}", img, doPost);
-            // 解析错误信息
-            try {
-                JSONObject res = JSONObject.parseObject(doPost);
-                if (res != null) {
-                    Object o = res.get("errcode");
-                    if (o instanceof Integer) {
-                        int code = (Integer) o;
-                        if (code > 0) {
-                            String errmsg = (String) res.get("errmsg");
-                            return Result.ERROR(code, errmsg);
+            List<DispatchProperties.Account> accounts = dispatchProperties.getAccounts();
+            if (accounts == null || accounts.isEmpty()) {
+                return Result.ERROR(500, "未配置发送账号");
+            }
+            List<DraftRequest> requests = new ArrayList<>();
+            List<String> skippedAccounts = new ArrayList<>();
+            for (DispatchProperties.Account account : accounts) {
+                if (account == null) {
+                    return Result.ERROR(500, "发送账号配置无效");
+                }
+                List<String> recipients = new ArrayList<>();
+                if (account.getRecipients() != null) {
+                    for (DispatchProperties.Recipient recipient : account.getRecipients()) {
+                        if (recipient != null && recipient.isEnabled() && "GROUP".equals(recipient.getType())) {
+                            recipients.add(recipient.getKey());
                         }
                     }
                 }
-            } catch (Exception e) {
-                log.error("发送图片失败 img:{}, webHook:{}", img, webHook, e);
-                return Result.ERROR(500, "解析异常");
-            }
-            return Result.OK(doPost);
-        } catch (Exception e) {
-            log.error("发送图片失败 img:{}, webHook:{}", img, webHook, e);
-        }
-        return Result.ERROR(500, "发送失败");
-    }
-
-    public static void main(String[] args) {
-        String img = "https://img.alicdn.com/bao/uploaded/i1/1879335580/O1CN01bxRJzY1r5guygOori_!!1879335580.jpg_500x500.jpg";
-        String img2 = "https://img.alicdn.com/bao/uploaded/i1/1879335580/O1CN01bxRJzY1r5guygOori_!!1879335580.jpg_300x300.jpg";
-        try {
-            URL imgUrl = new URL(img);
-            InputStream inputStream = imgUrl.openStream();
-            byte[] imageBytes = inputStream.readAllBytes();
-
-            byte[] bytes = Md5Utils.md5(imageBytes);
-            String result = "";
-            for (int i = 0; i < bytes.length; i++) {
-                String tmp = Integer.toHexString(bytes[i] & 0xFF);
-                if (tmp.length() == 1) {
-                    result = "0" + tmp;
-                } else {
-                    result += tmp;
+                if (recipients.isEmpty()) {
+                    skippedAccounts.add(account.getKey());
+                    continue;
                 }
-            }
-
-            System.out.println(result);
-
-            File file = null;
-            try {
-                String key = "1.png";
-                String tempPart = "/tmp/" + key;
-                URL url = new URL(img);
-                file = new File(tempPart);
-                FileUtils.copyInputStreamToFile(url.openStream(), file);
-                System.out.println(Md5Utils.md5File(file));
-            } catch (Exception e) {
-                e.printStackTrace();
-            } finally {
-                if (file != null) {
-                    file.delete();
+                DraftRequest request = new DraftRequest();
+                request.setName("业务群发-图文");
+                request.setAccountKey(account.getKey());
+                request.setRecipientKeys(recipients);
+                // 每个账号保存独立消息快照，顺序与本次业务消息一致。
+                List<DraftRequest.Message> snapshot = new ArrayList<>();
+                for (DraftRequest.Message item : messages) {
+                    snapshot.add(message(item.getType(), item.getContent()));
                 }
+                request.setMessages(snapshot);
+                requests.add(request);
             }
-
-        } catch (Exception e) {
+            if (requests.isEmpty()) {
+                return Result.ERROR(500, "没有已启用的接收群");
+            }
+            List<Long> taskIds = dispatchTestScheduler.createAndScheduleBatch(requests);
+            String taskResult = taskIds.size() == 1 ? "taskId=" + taskIds.get(0) : "taskIds=" + taskIds;
+            String skipped = skippedAccounts.isEmpty() ? "" : "; skippedAccountKeys=" + skippedAccounts;
+            return Result.OK(taskResult + "; queued=true" + skipped + "; 已入队，非已送达");
+        } catch (RuntimeException e) {
+            log.error("业务群发任务提交失败，需核对任务状态后再重试", e);
+            return Result.ERROR(500, "任务提交失败，请核对任务状态，勿自动重复提交");
         }
     }
 }

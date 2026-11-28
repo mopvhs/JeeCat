@@ -139,33 +139,14 @@ public class PushTaskBizService {
 
     }
 
+    /** 同一业务单的图片和文案一次入队，由发单服务统一控制顺序和间隔。 */
     private void send(String content, String img) {
-        if (StringUtils.isNotBlank(img)) {
-            Result<String> imgRes = qyWeiXinService.sendImage(img, "d64fcde3-8555-4e05-8ce4-529b7c50a966");
-            log.info("首次发送图片，img:{}, imgRes: {}",img, imgRes);
-            if (!Result.isOK(imgRes)) {
-                // 判断错误码，40009，表示图片过大，需要压缩
-                if (imgRes.getCode() != null && imgRes.getCode() == 40009) {
-                    img += "_500x500.jpg";
-                    // 重新发送
-                    imgRes = qyWeiXinService.sendImage(img, "d64fcde3-8555-4e05-8ce4-529b7c50a966");
-                    log.info("二次发送图片，img:{}, imgRes: {}",img, imgRes);
-                }
-            }
-            if (!Result.isOK(imgRes)) {
-                DingDingService.sendDingDingMsg("图片发送失败，img: " + img + ", imgRes: " + imgRes);
-            }
-            try {
-                Thread.sleep(3000);
-            } catch (Exception e) {
-
-            }
+        Result<String> result = qyWeiXinService.sendImageText(img, content);
+        log.info("图文任务入队结果: {}", result);
+        if (!Result.isOK(result)) {
+            DingDingService.sendDingDingMsg("图文任务入队失败，请核对任务状态: " + result);
+            throw new IllegalStateException("图文任务入队失败");
         }
-        if (StringUtils.isNotBlank(content)) {
-            log.info("text: {}", content);
-            Result<String> textRes = qyWeiXinService.sendText(content, "d64fcde3-8555-4e05-8ce4-529b7c50a966");
-        }
-
     }
 
     private Map<String, Object> textMap(String content, String rid) {

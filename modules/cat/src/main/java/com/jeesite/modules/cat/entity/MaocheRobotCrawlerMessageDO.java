@@ -26,6 +26,7 @@ import java.util.Date;
 		@Column(name="msg", attrName="msg", label="消息内容 口令信息采集 不会很长"),
 		@Column(name="msg_new", attrName="msgNew", label="msg_new"),
 		@Column(name="image_url", attrName="imageUrl", label="image_url"),
+        @Column(name="msgid", attrName="msgid", label="微信设备消息ID"),
 		@Column(name="msgsvrid", attrName="msgsvrid", label="微信消息id"),
 		@Column(name="fromtype", attrName="fromtype", label="微信fromtype"),
 		@Column(name="msgtype", attrName="msgtype", label="微信msgtype"),
@@ -53,6 +54,7 @@ public class MaocheRobotCrawlerMessageDO extends DataEntity<MaocheRobotCrawlerMe
 	private String msgNew;
 
 	private String imageUrl;
+    private String msgid;        // 微信设备消息 ID，历史记录可为空
 	private String msgsvrid;		// 微信消息id
 	private String fromtype;		// 微信fromtype
 	private String msgtype;		// 微信msgtype
@@ -138,6 +140,16 @@ public class MaocheRobotCrawlerMessageDO extends DataEntity<MaocheRobotCrawlerMe
 		this.msg = msg;
 	}
 	
+    /** 获取采集到的微信设备消息 ID，用于请求图片原图。 */
+    @Size(max=256, message="微信设备消息ID长度不能超过 256 个字符")
+    public String getMsgid() {
+        return msgid;
+    }
+
+    public void setMsgid(String msgid) {
+        this.msgid = msgid;
+    }
+
 	@NotBlank(message="微信消息id不能为空")
 	@Size(min=0, max=256, message="微信消息id长度不能超过 256 个字符")
 	public String getMsgsvrid() {

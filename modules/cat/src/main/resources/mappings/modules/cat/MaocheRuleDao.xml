@@ -12,4 +12,34 @@
 		ORDER BY ${sqlMap.order.toSql()}
 	</select> -->
 	
+    <select id="findByKeyNameLike" resultType="com.jeesite.modules.cat.entity.MaocheRuleDO">
+        SELECT *
+        FROM maoche_rule
+        WHERE key_name LIKE #{keyNamePattern}
+        ORDER BY update_date DESC
+    </select>
+
+    <insert id="addDispatchRecipientRule" useGeneratedKeys="true" keyProperty="id"
+            parameterType="com.jeesite.modules.cat.entity.MaocheRuleDO">
+        INSERT INTO maoche_rule
+        (key_name, content, status, create_by, create_date, update_by, update_date, remarks)
+        VALUES
+        (#{keyName}, #{content}, #{status}, #{createBy}, #{createDate}, #{updateBy}, #{updateDate}, #{remarks})
+    </insert>
+
+    <update id="updateDispatchRecipientRule">
+        UPDATE maoche_rule
+        SET key_name = #{keyName},
+            content = #{content},
+            status = #{status},
+            update_by = #{updateBy},
+            update_date = #{updateDate},
+            remarks = #{remarks}
+        WHERE id = #{id}
+    </update>
+
+    <delete id="deleteById">
+        DELETE FROM maoche_rule WHERE id = #{id}
+    </delete>
+
 </mapper>

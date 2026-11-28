@@ -2,7 +2,9 @@ package com.jeesite.modules.cat.service;
 
 import cn.hutool.http.body.RequestBody;
 import com.jeesite.common.collect.MapUtils;
+import com.jeesite.common.lang.StringUtils;
 import com.jeesite.common.utils.JsonUtils;
+import com.jeesite.common.web.Result;
 import com.jeesite.modules.cat.common.MtxHttpClientUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.http.HttpEntity;
@@ -35,6 +37,63 @@ import java.util.Map;
 public class FlameHttpService {
 
     private static final CloseableHttpClient HTTP_CLIENT = MtxHttpClientUtils.getHttpsClient();
+
+    /** 上游 HTTP、网络或无效响应失败，业务方收到后应终止当前链接处理，不再重试。 */
+    public static final int UPSTREAM_FAILURE_CODE = 20012;
+
+    // 与旧客户端隔离，严格接口禁用传输层自动重试，不改变原有公共方法的行为。
+    private static final CloseableHttpClient CHECKED_HTTP_CLIENT = MtxHttpClientUtils.getHttpsClient(false);
+    private static final RequestConfig CHECKED_REQUEST_CONFIG = RequestConfig.custom()
+            .setCookieSpec(CookieSpecs.STANDARD)
+            .setConnectTimeout(10_000)
+            .setSocketTimeout(10_000)
+            .setConnectionRequestTimeout(10_000)
+            .build();
+
+    /**
+     * 严格 GET：仅接受最终 2xx 且非空响应，HTTP 错误和网络异常直接返回 20012，不自动重试。
+     * 返回值只携带成功正文或简短失败原因，不把错误页、请求 URL 和密钥写入错误信息。
+     * 响应内容是否符合链接或 JSON 协议，由调用方继续校验。
+     */
+    public static Result<String> doGetChecked(String url) {
+        return executeChecked("GET", url, null);
+    }
+
+    /**
+     * 严格 JSON POST：与严格 GET 共用状态校验、10 秒连接/读取超时和响应资源释放规则。
+     * 不记录请求正文；不改变旧 doPost 的状态处理、日志及重试行为。
+     */
+    public static Result<String> doPostChecked(String url, String body) {
+        return executeChecked("POST", url, body);
+    }
+
+    /** 所有构建及执行异常都收敛为短错误，避免异常消息泄露带密钥的 URL 或请求正文。 */
+    private static Result<String> executeChecked(String method, String url, String body) {
+        try {
+            RequestBuilder builder = RequestBuilder.create(method)
+                    .setConfig(CHECKED_REQUEST_CONFIG)
+                    .setUri(url);
+            if ("POST".equals(method)) {
+                builder.setEntity(new StringEntity(body, ContentType.create("application/json", Charset.forName("UTF-8"))));
+            }
+            try (CloseableHttpResponse response = CHECKED_HTTP_CLIENT.execute(builder.build())) {
+                int status = response.getStatusLine().getStatusCode();
+                if (status < 200 || status >= 300) {
+                    // 404/5xx 等直接失败，不读取、更不向下游传递错误页正文。
+                    return Result.ERROR(UPSTREAM_FAILURE_CODE, "上游 HTTP 状态异常：" + status);
+                }
+                HttpEntity entity = response.getEntity();
+                String content = entity == null ? null : EntityUtils.toString(entity, "UTF-8");
+                if (StringUtils.isBlank(content)) {
+                    return Result.ERROR(UPSTREAM_FAILURE_CODE, "上游响应为空（HTTP " + status + "）");
+                }
+                return Result.OK(content);
+            }
+        } catch (Exception e) {
+            // 只返回异常类型，不附加 e.getMessage() 或完整堆栈，避免携带请求参数及响应内容。
+            return Result.ERROR(UPSTREAM_FAILURE_CODE, "上游请求失败：" + e.getClass().getSimpleName());
+        }
+    }
 
 //    @PostConstruct
 //    public void init() {

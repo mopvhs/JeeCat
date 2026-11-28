@@ -11,6 +11,7 @@ import com.jeesite.modules.cat.dao.MaocheRobotCrawlerMessageSyncDao;
 import com.jeesite.modules.cat.entity.MaocheRobotCrawlerMessageDO;
 import com.jeesite.modules.cat.entity.MaocheRobotCrawlerMessageProductDO;
 import com.jeesite.modules.cat.entity.MaocheRobotCrawlerMessageSyncDO;
+import com.jeesite.modules.cat.entity.OceanMonitorEventDO;
 import com.jeesite.modules.cat.enums.ElasticSearchIndexEnum;
 import com.jeesite.modules.cat.enums.OceanStatusEnum;
 import com.jeesite.modules.cat.es.config.es7.ElasticSearch7Service;
@@ -31,6 +32,7 @@ import com.jeesite.modules.cat.service.es.OceanEsService;
 import com.jeesite.modules.cat.service.es.dto.MaocheMessageProductIndex;
 import com.jeesite.modules.cat.service.es.dto.MaocheMessageSyncIndex;
 import com.jeesite.modules.cat.service.message.DingDingService;
+import com.jeesite.modules.cat.service.monitor.OceanMonitorReporter;
 import com.jeesite.modules.cat.service.stage.cg.ocean.SimilarContext;
 import com.jeesite.modules.cat.service.stage.cg.ocean.SimilarDetail;
 import com.jeesite.modules.cat.service.stage.cg.ocean.exception.QueryThirdApiException;
@@ -85,6 +87,9 @@ public abstract class AbstraUpOceanStage implements OceanUpStage {
     @Resource
     private OceanRuleService oceanRuleService;
 
+    @Resource
+    private OceanMonitorReporter oceanMonitorReporter;
+
 //    @Resource
 //    private OceanSyncService oceanSyncService;
 
@@ -93,6 +98,8 @@ public abstract class AbstraUpOceanStage implements OceanUpStage {
 
     @Override
     public void process(OceanUpContext context) {
+
+        reportParseEvent(context, "STARTED", "INIT", null, null);
 
         try {
             // 1. 构建基础的消息结构
@@ -125,37 +132,44 @@ public abstract class AbstraUpOceanStage implements OceanUpStage {
 
             // 统计
             statLog(context);
+            reportParseEvent(context, "SUCCEEDED", context.getMessageSync().getStatus(), null, null);
 
         } catch (QueryThirdApiException e) {
             String action = e.getAction();
-            // 查询失败后，是否需要保存消息
-            if (QueryThirdApiException.QUERY_FAIL.equals(action)) {
+            // 普通查询失败保留原有重试次数；明确上游失败只保存最终结果，不读取或更新重试频控。
+            boolean retryAllowed = QueryThirdApiException.QUERY_FAIL.equals(action);
+            if (retryAllowed || QueryThirdApiException.QUERY_FAIL_NO_RETRY.equals(action)) {
+                if (retryAllowed) {
+                    // 判断是否达到失败频控次数，沿用原有 times <= 3 条件。
+                    String key = "sync_fail_retry_" + context.getMessageSync().getId();
+                    String val = cacheService.get(key);
+                    long times = NumberUtils.toLong(val);
+                    if (times <= 3) {
+                        // 重试
+                        cacheService.incr(key);
+                        cacheService.expire(key, (int) TimeUnit.DAYS.toSeconds(1));
+                        // 重新调用下接口
+                        // 调用接口
+//                        oceanSyncService.retryOceanAnalysis(context.getMessageSync().getId());
 
-                // 判断是否达到失败频控次数，3次
-                String key = "sync_fail_retry_" + context.getMessageSync().getId();
-                String val = cacheService.get(key);
-                long times = NumberUtils.toLong(val);
-                if (times <= 3) {
-                    // 重试
-                    cacheService.incr(key);
-                    cacheService.expire(key, (int) TimeUnit.DAYS.toSeconds(1));
-                    // 重新调用下接口
-                    // 调用接口
-//                    oceanSyncService.retryOceanAnalysis(context.getMessageSync().getId());
+                        MaocheRobotCrawlerMessageSyncDO syncDO = maocheRobotCrawlerMessageSyncDao.getById(NumberUtils.toLong(context.getMessageSync().getId()));
+                        if (syncDO == null) {
+                            reportParseEvent(context, "FAILED", OceanStatusEnum.FAIL.name(), "SYNC_RECORD_MISSING", "重试时找不到公海同步记录");
+                            return;
+                        }
+                        updateFailQueryProduct(context, OceanStatusEnum.getByStatus(syncDO.getStatus()));
 
-                    MaocheRobotCrawlerMessageSyncDO syncDO = maocheRobotCrawlerMessageSyncDao.getById(NumberUtils.toLong(context.getMessageSync().getId()));
-                    if (syncDO == null) {
+                        String affType = syncDO.getAffType();
+                        OceanUpContext retryContext = new OceanUpContext(syncDO);
+                        reportParseEvent(context, "WAITING", "RETRY", "PARSE_UPSTREAM_RETRY", "第三方接口失败，进入业务既有重试流程");
+                        process(retryContext);
                         return;
                     }
-                    updateFailQueryProduct(context, OceanStatusEnum.getByStatus(syncDO.getStatus()));
-
-                    String affType = syncDO.getAffType();
-                    OceanUpContext retryContext = new OceanUpContext(syncDO);
-                    process(retryContext);
-                    return;
                 }
 
+                // 两类失败共用最终 FAIL 落库和索引更新，保留已记录的短错误及转链上下文。
                 updateFailQueryProduct(context, OceanStatusEnum.FAIL);
+                reportParseEvent(context, "FAILED", OceanStatusEnum.FAIL.name(), "PARSE_UPSTREAM_FAILED", e.getMessage());
 
                 // 需要写索引
                 List<Map<String, Object>> messageSyncIndex = OceanContentHelper.getMessageSyncIndex(Collections.singletonList(context.getMessageSync()), Collections.singletonList(context.getRobotMsg()));
@@ -164,11 +178,49 @@ public abstract class AbstraUpOceanStage implements OceanUpStage {
                 return;
             }
             log.error("查询第三方接口获取商品数据失败 message :{}", JsonUtils.toJSONString(context.getMessageSync()), e);
+            reportParseEvent(context, "FAILED", OceanStatusEnum.FAIL.name(), "PARSE_UPSTREAM_FAILED", e.getMessage());
         } catch (Exception e) {
             log.error("公海流程处理异常 message :{}", JsonUtils.toJSONString(context.getMessageSync()), e);
             updateFailQueryProduct(context, OceanStatusEnum.FAIL);
+            reportParseEvent(context, "FAILED", OceanStatusEnum.FAIL.name(), "PARSE_EXCEPTION", e.getMessage());
             DingDingService.sendParseDingDingMsg("公海流程处理异常 message :{}, e:{}", JsonUtils.toJSONString(context.getMessageSync()), e.getMessage());
         }
+    }
+
+    private void reportParseEvent(OceanUpContext context,
+                                  String eventType,
+                                  String businessStatus,
+                                  String errorCode,
+                                  String errorMessage) {
+        if (context == null || context.getMessageSync() == null) {
+            return;
+        }
+        MaocheRobotCrawlerMessageSyncDO sync = context.getMessageSync();
+        Long robotMsgId = sync.getRobotMsgId();
+        if (robotMsgId == null) {
+            return;
+        }
+        Map<String, Object> snapshot = new java.util.HashMap<>();
+        snapshot.put("syncId", sync.getUiid());
+        snapshot.put("robotMsgId", robotMsgId);
+        snapshot.put("affType", sync.getAffType());
+        snapshot.put("processed", sync.getProcessed());
+        snapshot.put("status", sync.getStatus());
+        snapshot.put("resourceIdCount", StringUtils.isBlank(sync.getResourceIds()) ? 0 : sync.getResourceIds().split(",").length);
+        oceanMonitorReporter.report(OceanMonitorEventDO.builder()
+                .traceKey("raw:" + robotMsgId)
+                .messageTraceId("m-" + robotMsgId)
+                .stage("PARSE")
+                .eventType(eventType)
+                .businessStatus(businessStatus)
+                .afterSnapshot(JsonUtils.toJSONString(snapshot))
+                .errorCode(errorCode)
+                .errorMessageSafe(errorMessage == null ? null : errorMessage.substring(0, Math.min(errorMessage.length(), 200)))
+                .sourceTable("maoche_robot_crawler_message_sync")
+                .sourcePk(String.valueOf(sync.getUiid()))
+                .eventTime(sync.getWxTime())
+                .idempotencyKey("parse-stage:" + robotMsgId + ":" + eventType + ":" + businessStatus + ":" + sync.getUiid())
+                .build());
     }
 
 

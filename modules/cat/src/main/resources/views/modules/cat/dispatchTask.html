@@ -1,0 +1,401 @@
+<% layout('/layouts/default.html', {title: '批量发单管理', libs: []}){ %>
+<div class="main-content">
+    <div class="box box-main">
+        <div class="box-header">
+            <h3>批量发单管理</h3>
+        </div>
+        <div class="box-body">
+            <p class="alert alert-warning">提交到发送网关不代表接收人已收到。UNKNOWN 表示结果不确定，账号将隔离暂停，禁止直接重试；必须人工核对后处理。IMAGE 第一版仅支持稳定、可公开访问的 HTTP(S) 图片 URL，不支持本地文件或临时链接。</p>
+            <div id="notice" role="alert"></div>
+            <button id="refresh" class="btn btn-default">刷新</button>
+            <% if(hasPermi('cat:dispatch:edit')){ %>
+                <button id="newTask" class="btn btn-primary">新建草稿</button>
+            <% } %>
+            <table class="table">
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>标题</th>
+                        <th>状态</th>
+                        <th>投递进度（非送达回执）</th>
+                        <th>操作</th>
+                    </tr>
+                </thead>
+                <tbody id="tasks"></tbody>
+            </table>
+            <button id="prev">上一页</button>
+            <span id="page"></span>
+            <button id="next">下一页</button>
+            <section id="editor" hidden>
+                <h4>草稿编辑</h4>
+                <label>标题
+                    <input id="title" maxlength="128">
+                </label>
+                <label>发送账号
+                    <select id="account"></select>
+                </label>
+                <div id="recipients"></div>
+                <p class="help-block">所有任务统一使用固定节奏：同一接收人的消息随机间隔 4～6 秒，切换接收人随机间隔 7～8 秒，无需设置且不能自定义。</p>
+                <div id="messages"></div>
+                <button id="addText">添加 TEXT</button>
+                <button id="addImage">添加 IMAGE</button>
+                <button id="preview">预览</button>
+                <button id="save">保存草稿</button>
+                <button id="closeEditor">关闭</button>
+                <pre id="previewBody"></pre>
+            </section>
+            <section id="detail" hidden>
+                <h4>详情 / 消息及接收人快照 / 投递进度</h4>
+                <div id="progressBody"></div>
+                <h4>消息快照</h4>
+                <div id="messageSnapshot"></div>
+                <h4>接收人快照</h4>
+                <div id="recipientSnapshot"></div>
+                <details>
+                    <summary>完整任务数据</summary>
+                    <pre id="detailBody"></pre>
+                </details>
+                <h4>投递记录</h4>
+                <pre id="deliveryBody"></pre>
+                <button id="deliveryPrev">上一页</button>
+                <span id="deliveryPage"></span>
+                <button id="deliveryNext">下一页</button>
+                <h4>请求流水（已提交 ≠ 发送成功）</h4>
+                <pre id="attemptBody"></pre>
+                <button id="attemptPrev">上一页</button>
+                <span id="attemptPage"></span>
+                <button id="attemptNext">下一页</button>
+            </section>
+        </div>
+    </div>
+</div>
+<% } %>
+<script>
+(function($) {
+    'use strict';
+    var base = '${ctx}/api/dispatch/tasks',
+        page = 1,
+        size = 20,
+        editing = null,
+        selected = null,
+        dp = 1,
+        ap = 1,
+        messages = [],
+        config = {},
+        editable = false;
+    <% if(hasPermi('cat:dispatch:edit')){ %>
+    editable = true;
+    <% } %>
+    function notice(t) {
+        $('#notice').text(t || '');
+    }
+    // 统一请求并提示权限、会话及业务错误。
+    function api(path, method, data) {
+        return $.ajax({
+            url: base + path,
+            type: method || 'GET',
+            contentType: 'application/json',
+            headers: method && method !== 'GET' ? {
+                'X-Dispatch-CSRF': config.csrfToken || ''
+            } : {},
+            data: data ? JSON.stringify(data) : undefined,
+            dataType: 'json'
+        }).then(function(r) {
+            if (!r || !r.success) {
+                notice(r && r.message || '操作失败');
+                return $.Deferred().reject().promise();
+            }
+            return r.data;
+        }, function(x) {
+            notice(x.status === 403 ? '无权限' : x.status === 401 ? '登录已过期' : '请求失败，请刷新核实状态后重试');
+            return $.Deferred().reject().promise();
+        });
+    }
+
+    function button(label, fn) {
+        return $('<button type="button" class="btn btn-default btn-sm">').text(label).on('click', fn);
+    }
+
+    function progress(root, t) {
+        var total = Number(t.total) || 0,
+            accepted = Number(t.accepted) || 0,
+            failed = Number(t.failed) || 0,
+            unknown = Number(t.unknown) || 0,
+            pending = Number(t.pending) || 0,
+            sending = Number(t.sending) || 0;
+        $('<p>').text('总投递 ' + total + ' · 已提交 ' + accepted + ' · 失败 ' + failed + ' · 不确定 ' + unknown + ' · 待处理 ' + pending + ' · 请求中 ' + sending).appendTo(root);
+        $('<progress>').attr({
+            max: Math.max(total, 1),
+            value: Math.max(0, total - pending - sending - unknown)
+        }).appendTo(root);
+        $('<p>').text('已处理接收人 ' + (t.recipients_processed || 0) + '；当前序号 ' + (t.current_seq == null ? '—' : t.current_seq) + '；下次允许请求 ' + (Number(t.next_at) > 0 ? new Date(Number(t.next_at)).toLocaleString() : '—')).appendTo(root);
+        if (unknown) {
+            $('<p class="text-danger">').text('结果不确定：账号已隔离，请人工核对，禁止直接重试。').appendTo(root);
+        }
+    }
+
+    function snapshot(root, data, cols) {
+        root.empty();
+        var table = $('<table class="table table-bordered">').appendTo(root),
+            head = $('<tr>').appendTo($('<thead>').appendTo(table)),
+            body = $('<tbody>').appendTo(table);
+        cols.forEach(function(c) {
+            $('<th>').text(c[1]).appendTo(head);
+        });
+        (data || []).forEach(function(r) {
+            var tr = $('<tr>').appendTo(body);
+            cols.forEach(function(c) {
+                $('<td>').css('white-space', 'pre-wrap').text(r[c[0]] == null ? '—' : r[c[0]]).appendTo(tr);
+            });
+        });
+    }
+
+    function rows(r) {
+        return r.items || r.rows || [];
+    }
+    // 加载任务列表，按状态和权限展示可用操作。
+    function load() {
+        api('?page=' + page + '&pageSize=' + size).done(function(r) {
+            $('#tasks').empty();
+            rows(r).forEach(function(t) {
+                var tr = $('<tr>').appendTo('#tasks');
+                [t.id, t.name, t.status].forEach(function(v) {
+                    $('<td>').text(v).appendTo(tr);
+                });
+                progress($('<td>').appendTo(tr), t);
+                var c = $('<td>').appendTo(tr);
+                c.append(button('详情', function() {
+                    selected = t.id;
+                    dp = ap = 1;
+                    detail();
+                }));
+                if (!editable) {
+                    return;
+                }
+                if (t.status === 'DRAFT') {
+                    c.append(button('编辑', function() {
+                        edit(t.id);
+                    }));
+                }
+                var actions = {
+                    DRAFT: ['start', 'cancel'],
+                    RUNNING: ['pause', 'cancel'],
+                    PAUSED: ['resume', 'cancel']
+                };
+                (actions[t.status] || []).filter(function(a) {
+                    return a !== 'resume' || (!Number(t.unknown) && !Number(t.sending));
+                }).concat(['copy']).forEach(function(a) {
+                    var labels = {
+                        start: '启动',
+                        pause: '暂停',
+                        resume: '继续',
+                        cancel: '取消',
+                        copy: '复制'
+                    };
+                    c.append(button(labels[a], function() {
+                        if (!window.confirm('确认' + labels[a] + '？启动/继续将安排真实发送。')) {
+                            return;
+                        }
+                        api('/' + t.id + '/' + a, 'POST', {}).done(function() {
+                            notice('操作已提交，请刷新核实进度；不代表发送成功');
+                            load();
+                        });
+                    }));
+                });
+            });
+            $('#page').text(' 第 ' + page + ' 页 ');
+            $('#next').prop('disabled', rows(r).length < size);
+        });
+    }
+
+    function draw() {
+        var root = $('#messages').empty();
+        messages.forEach(function(m, i) {
+            var line = $('<div>').appendTo(root);
+            $('<strong>').text((i + 1) + ' ' + m.type + ' ').appendTo(line);
+            $('<textarea rows="2" class="form-control">').val(m.content).on('input', function() {
+                m.content = $(this).val();
+            }).appendTo(line);
+            line.append(button('上移', function() {
+                if (i) {
+                    messages.splice(i - 1, 0, messages.splice(i, 1)[0]);
+                    draw();
+                }
+            }), button('下移', function() {
+                if (i < messages.length - 1) {
+                    messages.splice(i + 1, 0, messages.splice(i, 1)[0]);
+                    draw();
+                }
+            }), button('删除', function() {
+                messages.splice(i, 1);
+                draw();
+            }));
+        });
+    }
+    // 提交或预览前校验草稿，发送节奏由服务端统一管理，仅校验消息约束。
+    function draft() {
+        if (!messages.length) {
+            throw Error('至少添加一条消息');
+        }
+        messages.forEach(function(m) {
+            if (!m.content.trim()) {
+                throw Error('消息不能为空');
+            }
+            if (m.type === 'IMAGE' && !/^https?:\/\/[^\s]+$/i.test(m.content)) {
+                throw Error('图片必须是 HTTP(S) URL');
+            }
+        });
+        return {
+            name: $('#title').val(),
+            accountKey: $('#account').val(),
+            recipientKeys: $('#recipients input:checked').map(function() {
+                return $(this).val();
+            }).get(),
+            messages: messages
+        };
+    }
+
+    function open(d) {
+        editing = d.id || null;
+        $('#editor').prop('hidden', false);
+        $('#title').val(d.name || '');
+        $('#account').val(d.account_key || ((config.accounts || [])[0] || {}).id || '');
+        renderRecipients();
+        $('#recipients input').prop('checked', false);
+        (d.recipients || []).forEach(function(r) {
+            $('#recipients input').filter(function() {
+                return this.value === String(r.recipient_key || r.id);
+            }).prop('checked', true);
+        });
+        messages = (d.messages || []).map(function(m) {
+            return {
+                type: m.type || m.message_type,
+                content: m.content
+            };
+        });
+        draw();
+        $('#previewBody').empty();
+    }
+
+    function edit(id) {
+        api('/' + id).done(open);
+    }
+    // 分别加载任务快照、投递记录和请求流水。
+    function detail() {
+        api('/' + selected).done(function(d) {
+            $('#detail').prop('hidden', false);
+            $('#detailBody').text(JSON.stringify(d, null, 2));
+            progress($('#progressBody').empty(), d);
+            snapshot($('#messageSnapshot'), d.messages, [
+                ['seq', '顺序（从0开始）'],
+                ['type', '类型'],
+                ['content', '内容 / 图片URL']
+            ]);
+            snapshot($('#recipientSnapshot'), d.recipients, [
+                ['seq', '顺序（从0开始）'],
+                ['name', '名称'],
+                ['type', '类型'],
+                ['conv_id', '会话快照']
+            ]);
+        });
+        records('deliveries', dp, 'delivery');
+        records('attempts', ap, 'attempt');
+    }
+
+    function records(kind, p, prefix) {
+        api('/' + selected + '/' + kind + '?page=' + p + '&pageSize=' + size).done(function(r) {
+            $('#' + prefix + 'Body').text(JSON.stringify(r, null, 2));
+            $('#' + prefix + 'Page').text(' 第 ' + p + ' 页 ');
+            $('#' + prefix + 'Next').prop('disabled', rows(r).length < size);
+        });
+    }
+    $('#refresh').on('click', function() {
+        load();
+        if (selected) {
+            detail();
+        }
+    });
+    $('#prev').on('click', function() {
+        if (page > 1) {
+            page--;
+            load();
+        }
+    });
+    $('#next').on('click', function() {
+        page++;
+        load();
+    });
+    $('#newTask').on('click', function() {
+        open({});
+    });
+    $('#closeEditor').on('click', function() {
+        $('#editor').prop('hidden', true);
+    });
+    $('#addText,#addImage').on('click', function() {
+        messages.push({
+            type: this.id === 'addText' ? 'TEXT' : 'IMAGE',
+            content: ''
+        });
+        draw();
+    });
+    $('#preview').on('click', function() {
+        try {
+            $('#previewBody').text(JSON.stringify(draft(), null, 2));
+        } catch (e) {
+            notice(e.message);
+        }
+    });
+    $('#save').on('click', function() {
+        try {
+            var payload = draft();
+            api(editing ? '/' + editing : '', editing ? 'PUT' : 'POST', payload).done(function() {
+                $('#editor').prop('hidden', true);
+                notice('草稿已保存，尚未启动');
+                load();
+            });
+        } catch (e) {
+            notice(e.message);
+        }
+    });
+    $('#deliveryPrev').on('click', function() {
+        if (dp > 1) {
+            dp--;
+            records('deliveries', dp, 'delivery');
+        }
+    });
+    $('#deliveryNext').on('click', function() {
+        dp++;
+        records('deliveries', dp, 'delivery');
+    });
+    $('#attemptPrev').on('click', function() {
+        if (ap > 1) {
+            ap--;
+            records('attempts', ap, 'attempt');
+        }
+    });
+    $('#attemptNext').on('click', function() {
+        ap++;
+        records('attempts', ap, 'attempt');
+    });
+    api('/config').done(function(c) {
+        config = c;
+        (c.accounts || []).forEach(function(a) {
+            $('<option>').val(a.id).text(a.name || a.id).appendTo('#account');
+        });
+        renderRecipients();
+    }); // 根据当前发送账号展示对应接收人。
+    function renderRecipients() {
+        $('#recipients').empty();
+        var a = (config.accounts || []).filter(function(a) {
+            return a.id === $('#account').val();
+        })[0] || {};
+        (a.recipients || []).forEach(function(r) {
+            var l = $('<label>').appendTo('#recipients');
+            $('<input type="checkbox">').val(r.id).appendTo(l);
+            l.append(document.createTextNode(r.name || r.id));
+        });
+    }
+    $('#account').on('change', renderRecipients);
+    load();
+})(jQuery);
+</script>

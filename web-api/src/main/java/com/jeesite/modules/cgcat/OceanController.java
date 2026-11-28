@@ -5,7 +5,6 @@ import com.jeesite.common.entity.Page;
 import com.jeesite.common.lang.DateUtils;
 import com.jeesite.common.lang.NumberUtils;
 import com.jeesite.common.lang.StringUtils;
-import com.jeesite.common.utils.JsonUtils;
 import com.jeesite.common.web.Result;
 import com.jeesite.modules.cat.BrandLibCondition;
 import com.jeesite.modules.cat.dao.MaocheRobotCrawlerMessageDao;
@@ -35,6 +34,7 @@ import com.jeesite.modules.cat.service.cg.brand.BrandLibService;
 import com.jeesite.modules.cat.service.cg.ocean.OceanSearchService;
 import com.jeesite.modules.cat.service.cg.search.BrandLibSearchService;
 import com.jeesite.modules.cat.service.cg.third.RpaWechatMessageRuleAdapter;
+import com.jeesite.modules.cat.service.cg.third.WechatRobotAdapter;
 import com.jeesite.modules.cat.service.es.dto.MaocheMessageProductIndex;
 import com.jeesite.modules.cat.service.es.dto.MaocheMessageSyncIndex;
 import com.jeesite.modules.cgcat.dto.ProductCategoryVO;
@@ -51,6 +51,7 @@ import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.bucket.filter.FilterAggregationBuilder;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.springframework.stereotype.Controller;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseBody;
@@ -112,6 +113,9 @@ public class OceanController {
 
     @Resource
     private RpaWechatMessageRuleAdapter rpaWechatMessageRuleAdapter;
+
+    @Resource
+    private WechatRobotAdapter wechatRobotAdapter;
 
 //    @RequestMapping(value = "ocean/msg/product/search")
 //    public Page<OceanMessageProductVO> oceanMsgProductSearch(@RequestBody OceanMsgProductSearchRequest query,
@@ -468,34 +472,14 @@ public class OceanController {
         return Result.OK(categoryVO);
     }
 
-    @RequestMapping(value = "/ocean/msg/update/ai/rule")
+    /** 将新发单人追加到 dispatch 的来源群规则，服务令牌仅在后端使用。 */
+    @PostMapping(value = "/ocean/msg/update/ai/rule")
     @ResponseBody
     public Result<Boolean> updateRule(@RequestBody UpdateRuleVO ruleVO) {
-
-        JSONObject messageRule = rpaWechatMessageRuleAdapter.getMsgRule(null);
-        WxMsgRule rule = null;
-        if (messageRule != null && messageRule.getString("rule") != null) {
-            rule = JSONObject.parseObject(messageRule.getString("rule"), WxMsgRule.class);
+        if (ruleVO == null) {
+            return Result.ERROR(400, "更新参数不能为空");
         }
-
-        if (rule == null || rule.getAutoRelationMap() == null) {
-            return Result.OK(false);
-        }
-        WxMsgRule.AutoRelation relationMap = rule.getAutoRelationMap().get(ruleVO.getChatWxId());
-
-        List<String> ids = relationMap.getFromIds();
-        if (CollectionUtils.isEmpty(ids)) {
-            ids = new ArrayList<>();
-        }
-
-        ids.add(ruleVO.getRobotSendId());
-        ids = ids.stream().distinct().collect(Collectors.toList());
-        relationMap.setFromIds(ids);
-
-        String ruleStr = JsonUtils.toJSONString(rule);
-
-        boolean b = rpaWechatMessageRuleAdapter.updateFriendRule(null, ruleStr);
-        return Result.OK(b);
+        return wechatRobotAdapter.updateAutoRelation(ruleVO.getChatWxId(), ruleVO.getRobotSendId());
     }
 
     /**

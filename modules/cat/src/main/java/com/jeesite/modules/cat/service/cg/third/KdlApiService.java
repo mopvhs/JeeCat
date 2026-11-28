@@ -29,7 +29,7 @@ public class KdlApiService {
     }
 
     private static String pageUrl = "https://dev.kdlapi.com/testproxy"; // 要访问的目标网页
-    private static String proxyIp = "e670.kdltps.com"; // 隧道服务器域名
+    private static String proxyIp = "o161.kdltps.com"; // 隧道服务器域名
     private static int proxyPort = 15818; // 端口号
     // 用户名密码, 若已添加白名单则不需要添加
     private static String username = "t12465579219035";

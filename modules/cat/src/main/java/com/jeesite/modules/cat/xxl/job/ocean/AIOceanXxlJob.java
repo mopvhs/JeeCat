@@ -11,6 +11,7 @@ import com.jeesite.modules.cat.dao.MaocheRobotCrawlerMessageDao;
 import com.jeesite.modules.cat.dao.MaocheRobotCrawlerMessageSyncDao;
 import com.jeesite.modules.cat.entity.MaocheRobotCrawlerMessageDO;
 import com.jeesite.modules.cat.entity.MaocheRobotCrawlerMessageSyncDO;
+import com.jeesite.modules.cat.entity.OceanMonitorEventDO;
 import com.jeesite.modules.cat.enums.ElasticSearchIndexEnum;
 import com.jeesite.modules.cat.enums.OceanStatusEnum;
 import com.jeesite.modules.cat.es.config.es7.ElasticSearch7Service;
@@ -19,6 +20,7 @@ import com.jeesite.modules.cat.service.cg.ocean.dto.AIMessage;
 import com.jeesite.modules.cat.service.cg.ocean.dto.AIMessageInfo;
 import com.jeesite.modules.cat.service.cg.third.WechatRobotAdapter;
 import com.jeesite.modules.cat.service.es.OceanEsService;
+import com.jeesite.modules.cat.service.monitor.OceanMonitorReporter;
 import com.xxl.job.core.handler.IJobHandler;
 import com.xxl.job.core.handler.annotation.XxlJob;
 import lombok.Data;
@@ -69,6 +71,9 @@ public class AIOceanXxlJob extends IJobHandler {
 
     @Resource
     private OceanEsService oceanEsService;
+
+    @Resource
+    private OceanMonitorReporter oceanMonitorReporter;
 
     @Override
     @XxlJob("aiOceanXxlJob")
@@ -142,6 +147,7 @@ public class AIOceanXxlJob extends IJobHandler {
 
         // 按照时间从小到大排序
         messages = messages.stream().sorted(Comparator.comparing(i -> i.getTime().getTime())).collect(Collectors.toList());
+        recordAiEvent(messages, "STARTED", "AI_WAITING", null, null, null, null);
 
 //        List<String> statusList = new ArrayList<>();
 //        statusList.add(OceanStatusEnum.SIMILAR.name());
@@ -154,6 +160,7 @@ public class AIOceanXxlJob extends IJobHandler {
             if (messages.size() == 1 && messages.get(0).getMsgtype().equals("2")) {
                 // 直接失败
                 maocheRobotCrawlerMessageDao.updateStatus(msgIds, "FAILED_TEXT_MISSED");
+                recordAiEvent(messages, "FAILED", "FAILED_TEXT_MISSED", "AI_TEXT_MISSED", "未找到对应的公海文本记录", null, null);
                 return false;
             }
 
@@ -171,6 +178,7 @@ public class AIOceanXxlJob extends IJobHandler {
             cacheService.delete(key);
             // 多次不存在，直接废弃
             maocheRobotCrawlerMessageDao.updateStatus(msgIds, "FAILED_SYNC_MISSED");
+            recordAiEvent(messages, "FAILED", "FAILED_SYNC_MISSED", "SYNC_RECORD_MISSING", "多次未找到公海同步记录", null, null);
             return false;
 
         }
@@ -185,6 +193,7 @@ public class AIOceanXxlJob extends IJobHandler {
         long current = System.currentTimeMillis();
         boolean timeout = false;
         List<AIMessage> aiMessages = new ArrayList<>();
+        List<Long> imageReadyMessageIds = new ArrayList<>();
 
         long minutes = TimeUnit.MINUTES.toMillis(30);
 
@@ -208,30 +217,45 @@ public class AIOceanXxlJob extends IJobHandler {
 //                }
                 // todo 查询原图是否下载完成
                 JSONObject messageDetail = wechatRobotAdapter.getMessageDetail(message.getToid(), message.getMsgsvrid());
-                if (messageDetail == null || StringUtils.isBlank(messageDetail.getString("ext"))) {
+                // ext 有值不代表原图已准备好，只有以 http:// 开头时才是可用图片地址。
+                if (messageDetail == null || !StringUtils.startsWith(messageDetail.getString("ext"), "http://b1.wcr222.top")) {
                     // 次数判断
                     String imgKey = "imgMatch_" + message.getMsgsvrid();
                     String s = cacheService.get(imgKey);
                     long c = NumberUtils.toLong(s);
                     // 1次机会
                     if (c < 1) {
+                        // 优先使用采集入库的设备消息 ID，历史记录为空时从消息详情获取。
+                        String msgId = message.getMsgid();
+                        if (StringUtils.isBlank(msgId) && messageDetail != null) {
+                            msgId = messageDetail.getString("msgId");
+                        }
+                        if (StringUtils.isBlank(msgId)) {
+                            log.warn("获取原图缺少 msgId，等待消息详情同步 msgSvrId={}", message.getMsgsvrid());
+                            imgMatch = false;
+                            break;
+                        }
                         cacheService.incr(imgKey);
                         cacheService.expire(imgKey, 86400);
                         log.info("大图获取为空 getMsgsvrid {}", message.getMsgsvrid());
                         imgMatch = false;
                         // wxid_xzyl8uv7peea12:{"Thumb":"http://b1.wcr222.top/ff386c874d9d22eb/2026/04/18/f8261889d16249d8ab711329cc0d35df.jpg","Md5":"b8edbaefd3584f4803e3bf16183c4da7","length":35981, "hdlen":72312}
-                        String imgContent = messageDetail.getString("content");
+                        // 消息详情尚未同步时，使用采集内容提取图片 MD5。
+                        String imgContent = messageDetail == null ? message.getMsg() : messageDetail.getString("content");
                         String md5 = extractMd5(imgContent);
 
                         // 调用一次接口，获取大图
-                        wechatRobotAdapter.getImageDetail(message.getToid(), message.getFromgid(), message.getMsgsvrid(), md5);
+                        wechatRobotAdapter.getImageDetail(message.getToid(), message.getFromgid(), msgId, message.getMsgsvrid(), md5);
                         break;
                     } else {
-                        continue;
+                        // 已经请求过但原图仍未准备好，本轮不能继续构建 AI 消息。
+                        imgMatch = false;
+                        break;
                     }
 
                 } else {
                     img = messageDetail.getString("ext");
+                    imageReadyMessageIds.add(message.getIid());
                 }
                 // {"Thumb":"http://b1.wcr222.top/ff386c874d9d22eb/2025/03/30/418af5996afb493984a851c7bd96cf77.jpg","Md5":"","length":118815, "hdlen":0}
                 msg.setContent(img);
@@ -281,13 +305,19 @@ public class AIOceanXxlJob extends IJobHandler {
             aiMessages.add(msg);
         }
         if (imgMatch != null && !imgMatch) {
+            recordAiEvent(messages, "WAITING", "AI_IMAGE_NOT_READY", "AI_IMAGE_NOT_READY", "图片原图尚未准备好", null, null);
             return false;
+        }
+        if (picNum > 0 && imageReadyMessageIds.size() == picNum) {
+            recordAiEvent(messages, "SUCCEEDED", "AI_IMAGE_READY", null, "图片原图已准备好", null,
+                    imageReadyMessageIds);
         }
         if (timeout) {
             // 更新索引
             oceanEsService.updateRobotState(msgIds, AI_FAILED_TIMEOUT.name(), null, syncMap);
 
             maocheRobotCrawlerMessageDao.updateStatus(msgIds, AI_FAILED_TIMEOUT.name());
+            recordAiEvent(messages, "FAILED", AI_FAILED_TIMEOUT.name(), "AI_INPUT_TIMEOUT", "文本超过 AI 允许时效", null, null);
             return false;
         }
         if (failed) {
@@ -295,12 +325,14 @@ public class AIOceanXxlJob extends IJobHandler {
             oceanEsService.updateRobotState(msgIds, "FAILED_ANALYSIS", null, syncMap);
 
             maocheRobotCrawlerMessageDao.updateStatus(msgIds, "FAILED_ANALYSIS");
+            recordAiEvent(messages, "FAILED", "FAILED_ANALYSIS", "PARSE_FAILED", "公海解析状态不可用", null, null);
             return false;
         }
         if (similar) {
             oceanEsService.updateRobotState(msgIds, "FAILED_SIMILAR", null, syncMap);
 
             maocheRobotCrawlerMessageDao.updateStatus(msgIds, "FAILED_SIMILAR");
+            recordAiEvent(messages, "FAILED", "FAILED_SIMILAR", "PARSE_SIMILAR", "公海内容相似", null, null);
             return false;
         }
         if (!match) {
@@ -316,9 +348,11 @@ public class AIOceanXxlJob extends IJobHandler {
                         // 修改状态为需要再次加工
                         maocheRobotCrawlerMessageDao.updateStatus(msgIds, "RETRY");
                         log.error("关联车单从公海查询聚合失败，存在漏单 robotMsgIds：{}，picNum:{}, sync:{}", msgIds, picNum, JSONObject.toJSONString(syncMap.keySet()));
+                        recordAiEvent(messages, "FAILED", "RETRY", "SYNC_RECORD_MISSING", "关联车单存在漏单，转入再次加工", null, null);
                     } else {
                         cacheService.incr(key);
                         cacheService.expire(key, 86400);
+                        recordAiEvent(messages, "WAITING", "AI_WAITING", "SYNC_RECORD_MISSING", "关联车单公海记录尚未齐全", null, null);
                     }
                 }
             }
@@ -330,16 +364,88 @@ public class AIOceanXxlJob extends IJobHandler {
         info.setTaskId(UUID.randomUUID().toString());
         info.setContents(aiMessages);
 
-        log.info("send to ai info {}", JsonUtils.toJSONString(info));
+        String payload = JsonUtils.toJSONString(info);
+        // 文本和图片均已完成转换，AI 消息体及请求内容构建成功。
+        recordAiEvent(messages, "SUCCEEDED", "AI_MESSAGE_BUILT", null, "AI 消息构建成功", info.getTaskId(),
+                aiMessageIds(aiMessages));
+
+        log.info("send to ai info {}", payload);
 
         // todo 发送给Ai，并且标记状态为新的状态
-        String s = FlameHttpService.doPost("https://wx.mtxtool.com/maoche/enqueue_task.html", JsonUtils.toJSONString(info));
+        String s = FlameHttpService.doPost("https://wx.mtxtool.com/maoche/enqueue_task.html", payload);
+        // 提交节点额外保存完整请求内容，诊断页可展开核对本次实际发送的文本和图片。
+        recordAiEvent(messages,
+                StringUtils.isBlank(s) ? "UNKNOWN" : "SUCCEEDED",
+                "OCEAN",
+                StringUtils.isBlank(s) ? "AI_SUBMIT_UNKNOWN" : null,
+                StringUtils.isBlank(s) ? "AI 队列未返回可记录的响应" : null,
+                info.getTaskId(),
+                aiMessageIds(aiMessages),
+                payload);
 
         // 更新索引
         oceanEsService.updateRobotState(msgIds, "OCEAN", null, syncMap);
         maocheRobotCrawlerMessageDao.updateStatus(msgIds, "OCEAN");
 
         return true;
+    }
+
+    private void recordAiEvent(List<MaocheRobotCrawlerMessageDO> messages,
+                               String eventType,
+                               String businessStatus,
+                               String errorCode,
+                               String errorMessage,
+                               String aiTaskId,
+                               List<Long> aiMessageIds) {
+        recordAiEvent(messages, eventType, businessStatus, errorCode, errorMessage, aiTaskId, aiMessageIds, null);
+    }
+
+    /**
+     * 记录 AI 阶段监控事件。
+     * submitContent 只在提交 AI 任务节点传入，用于诊断页还原实际提交的请求内容。
+     */
+    private void recordAiEvent(List<MaocheRobotCrawlerMessageDO> messages,
+                               String eventType,
+                               String businessStatus,
+                               String errorCode,
+                               String errorMessage,
+                               String aiTaskId,
+                               List<Long> aiMessageIds,
+                               String submitContent) {
+        if (CollectionUtils.isEmpty(messages)) {
+            return;
+        }
+        Long relationId = messages.get(0).getRelationId();
+        List<Long> ids = messages.stream().map(MaocheRobotCrawlerMessageDO::getIid).toList();
+        Map<String, Object> snapshot = new HashMap<>();
+        snapshot.put("messageIds", ids);
+        snapshot.put("messageCount", ids.size());
+        if (aiMessageIds != null) {
+            snapshot.put("aiMessageIds", aiMessageIds);
+            snapshot.put("submitContentCount", aiMessageIds.size());
+        }
+        oceanMonitorReporter.report(OceanMonitorEventDO.builder()
+                .traceKey(relationId == null ? "messages:" + ids : "relation:" + relationId)
+                .orderTraceId(relationId == null ? null : "o-" + relationId)
+                .stage("AI")
+                .eventType(eventType)
+                .businessStatus(businessStatus)
+                .afterSnapshot(JsonUtils.toJSONString(snapshot))
+                .submitContent(submitContent)
+                .errorCode(errorCode)
+                .errorMessageSafe(errorMessage)
+                .aiTaskId(aiTaskId)
+                .sourceTable("maoche_robot_crawler_message")
+                .sourcePk(String.valueOf(ids.get(0)))
+                .idempotencyKey("ai:" + ids + ":" + eventType + ":" + businessStatus + ":" + aiTaskId)
+                .build());
+    }
+
+    private List<Long> aiMessageIds(List<AIMessage> messages) {
+        if (CollectionUtils.isEmpty(messages)) {
+            return Collections.emptyList();
+        }
+        return messages.stream().map(AIMessage::getMsgId).collect(Collectors.toList());
     }
 
 

@@ -1,5 +1,19 @@
 package com.jeesite.modules.cgcat;
 
+import com.jeesite.modules.cat.service.dispatch.DispatchService;
+import com.jeesite.modules.cat.service.dispatch.DispatchProperties;
+import com.jeesite.modules.cat.service.dispatch.DraftRequest;
+import com.jeesite.modules.cat.web.DispatchTaskController;
+import com.jeesite.modules.sys.utils.UserUtils;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.ResponseBody;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.apache.shiro.authz.annotation.RequiresPermissions;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpSession;
+import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
 import com.google.common.collect.Lists;
 import com.jeesite.common.collect.MapUtils;
 import com.jeesite.common.config.Global;
@@ -64,6 +78,78 @@ import java.util.stream.Collectors;
 @Controller
 @RequestMapping(value = "${adminPath}/api/")
 public class TestController {
+
+    /** 仅用于消息写入接口的临时联调，联调结束后恢复会话令牌。 */
+    private static final String DISPATCH_MESSAGES_TEST_CSRF = "8dbed03d-bca3-6e96-7927-6267dbaeb23b";
+
+    @Resource
+    private DispatchService dispatchService;
+
+    @Resource
+    private DispatchProperties dispatchProperties;
+
+    @Resource
+    private com.jeesite.modules.cat.service.dispatch.DispatchTestScheduler dispatchTestScheduler;
+
+    /** 无需登录，创建后立即安排应用内异步发送；仅供受限环境授权联调。 */
+    @PostMapping("test/dispatch/messages")
+    @ResponseBody
+    public String dispatchMessages(
+            @RequestBody DraftRequest body,
+            HttpServletRequest request) {
+        validateDispatchCsrf(request, DISPATCH_MESSAGES_TEST_CSRF);
+        // 只调度本次任务；成功响应不代表网关受理或送达。
+        long id = dispatchTestScheduler.createAndSchedule(body);
+        return "taskId=" + id + "; queued=true; 已立即安排应用内异步发送，非已发送或送达";
+    }
+
+    /** 显式确认后，仅对指定任务执行一次发送步骤。 */
+    @PostMapping("test/dispatch/tasks/{id}/send")
+    @ResponseBody
+    public String dispatchSend(@PathVariable("id") long id,
+            @RequestParam(value = "confirm", defaultValue = "false") boolean confirm,
+            HttpServletRequest request) {
+        String actor = dispatchActor(request);
+        if (!confirm) {
+            throw new IllegalArgumentException("真实发送必须明确 confirm=true");
+        }
+        return dispatchResult(id, dispatchService.sendTestStep(actor, id));
+    }
+
+    // 复用发单配置接口生成的会话令牌，校验完成前不写业务数据。
+    private String dispatchActor(HttpServletRequest request) {
+        HttpSession session = request.getSession(false);
+        String expected = session == null ? null : (String) session.getAttribute(
+                DispatchTaskController.class.getName() + ".csrf");
+        validateDispatchCsrf(request, expected);
+        String actor = UserUtils.getUser().getUserCode();
+        if (actor == null || actor.trim().isEmpty()) {
+            throw new IllegalArgumentException("请先登录");
+        }
+        if (!dispatchProperties.isEnabled()) {
+            throw new IllegalArgumentException("dispatch disabled");
+        }
+        return actor;
+    }
+
+    /** 仅校验请求令牌，不依赖登录态；调用方分别执行身份及开关检查。 */
+    private void validateDispatchCsrf(HttpServletRequest request, String expected) {
+        String actual = request.getHeader("X-Dispatch-CSRF");
+        if (expected == null || actual == null || !MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                actual.getBytes(StandardCharsets.UTF_8))) {
+            throw new SecurityException("CSRF validation failed");
+        }
+    }
+
+    // ACCEPTED 仅代表上游受理，不代表消息已送达。
+    private String dispatchResult(long id, Map<String, Object> task) {
+        return "taskId=" + id + ", status=" + task.get("status")
+                + ", total=" + task.get("total") + ", accepted=" + task.get("accepted")
+                + ", failed=" + task.get("failed") + ", unknown=" + task.get("unknown")
+                + ", pending=" + task.get("pending") + ", sending=" + task.get("sending")
+                + ", next_at=" + task.get("next_at") + "; ACCEPTED仅表示受理，非送达";
+    }
 
     @Resource
     private ElasticSearch7Service elasticSearch7Service;

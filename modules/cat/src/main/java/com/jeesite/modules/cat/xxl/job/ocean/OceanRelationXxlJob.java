@@ -1,11 +1,14 @@
 package com.jeesite.modules.cat.xxl.job.ocean;
 
 import com.jeesite.common.lang.NumberUtils;
+import com.jeesite.common.utils.JsonUtils;
 import com.jeesite.modules.cat.dao.MaocheRobotCrawlerMessageDao;
 import com.jeesite.modules.cat.dao.MaocheRobotCrawlerMessageSyncDao;
 import com.jeesite.modules.cat.entity.MaocheRobotCrawlerMessageDO;
 import com.jeesite.modules.cat.entity.MaocheRobotCrawlerMessageSyncDO;
+import com.jeesite.modules.cat.entity.OceanMonitorEventDO;
 import com.jeesite.modules.cat.service.es.OceanEsService;
+import com.jeesite.modules.cat.service.monitor.OceanMonitorReporter;
 import com.xxl.job.core.handler.IJobHandler;
 import com.xxl.job.core.handler.annotation.XxlJob;
 import lombok.extern.slf4j.Slf4j;
@@ -34,6 +37,9 @@ public class OceanRelationXxlJob extends IJobHandler {
 
     @Resource
     private OceanEsService oceanEsService;
+
+    @Resource
+    private OceanMonitorReporter oceanMonitorReporter;
 
     @Override
     @XxlJob("oceanRelationXxlJob")
@@ -94,7 +100,8 @@ public class OceanRelationXxlJob extends IJobHandler {
                 if (CollectionUtils.isNotEmpty(relations)) {
                     // 写入关联关系
                     List<Long> ids = relations.stream().map(MaocheRobotCrawlerMessageDO::getIid).toList();
-                    maocheRobotCrawlerMessageDao.relationMessage(ids, relationId);
+                    int updated = maocheRobotCrawlerMessageDao.relationMessage(ids, relationId);
+                    recordRelationEvent(ids, relationId, updated > 0 ? "SUCCEEDED" : "FAILED");
                 }
 
                 relations = new ArrayList<>();
@@ -117,7 +124,8 @@ public class OceanRelationXxlJob extends IJobHandler {
             if (left >= 0) {
                 List<Long> ids = relations.stream().map(MaocheRobotCrawlerMessageDO::getIid).toList();
                 relationId = relations.get(0).getIid();
-                maocheRobotCrawlerMessageDao.relationMessage(ids, relationId);
+                int updated = maocheRobotCrawlerMessageDao.relationMessage(ids, relationId);
+                recordRelationEvent(ids, relationId, updated > 0 ? "SUCCEEDED" : "FAILED");
                 // 更新索引
                 // 查询sync
                 List<MaocheRobotCrawlerMessageSyncDO> syncMsgs = maocheRobotCrawlerMessageSyncDao.listRobotMsgIds(ids, null);
@@ -128,6 +136,24 @@ public class OceanRelationXxlJob extends IJobHandler {
             }
         }
 
+    }
+
+    private void recordRelationEvent(List<Long> ids, long relationId, String eventType) {
+        Map<String, Object> snapshot = new HashMap<>();
+        snapshot.put("relationId", relationId);
+        snapshot.put("messageIds", ids);
+        snapshot.put("messageCount", ids.size());
+        oceanMonitorReporter.report(OceanMonitorEventDO.builder()
+                .traceKey("relation:" + relationId)
+                .orderTraceId("o-" + relationId)
+                .stage("RELATION")
+                .eventType(eventType)
+                .businessStatus("FINISHED")
+                .afterSnapshot(JsonUtils.toJSONString(snapshot))
+                .sourceTable("maoche_robot_crawler_message")
+                .sourcePk(String.valueOf(relationId))
+                .idempotencyKey("relation:" + relationId + ":" + eventType + ":" + ids)
+                .build());
     }
 
     private void dispatchGroup(Map<String, Map<String, List<MaocheRobotCrawlerMessageDO>>> group, List<MaocheRobotCrawlerMessageDO> dos) {
