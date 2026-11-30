@@ -3,10 +3,13 @@ package com.jeesite.modules.cat.service;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import javax.annotation.Resource;
 
 import com.jeesite.common.lang.StringUtils;
 import com.jeesite.common.utils.JsonUtils;
 import com.jeesite.common.web.Result;
+import com.jeesite.modules.cat.dao.MaocheRobotCrawlerMessageDao;
+import com.jeesite.modules.cat.entity.MaocheRobotCrawlerMessageDO;
 import com.jeesite.modules.cat.enums.OceanStatusEnum;
 import org.apache.commons.collections.CollectionUtils;
 import org.springframework.stereotype.Service;
@@ -24,6 +27,30 @@ import com.jeesite.modules.cat.dao.MaocheRobotCrawlerMessageSyncDao;
  */
 @Service
 public class MaocheRobotCrawlerMessageSyncService extends CrudService<MaocheRobotCrawlerMessageSyncDao, MaocheRobotCrawlerMessageSyncDO> {
+
+    @Resource
+    private MaocheRobotCrawlerMessageDao maocheRobotCrawlerMessageDao;
+
+    /** 按公海卡片查询采集原文，禁止用转链或 AI 加工后的内容替代。 */
+    public Result<String> getOriginalMessage(Long syncMsgId) {
+        if (syncMsgId == null || syncMsgId <= 0) {
+            return Result.ERROR(400, "公海卡片 ID 必须为正数");
+        }
+        MaocheRobotCrawlerMessageSyncDO sync = dao.getById(syncMsgId);
+        if (sync == null) {
+            return Result.ERROR(404, "未找到该公海卡片的同步记录");
+        }
+        Long robotMsgId = sync.getRobotMsgId();
+        if (robotMsgId == null || robotMsgId <= 0) {
+            return Result.ERROR(404, "该公海卡片未关联有效的采集消息");
+        }
+        MaocheRobotCrawlerMessageDO message = maocheRobotCrawlerMessageDao.getById(robotMsgId);
+        if (message == null) {
+            return Result.ERROR(404, "未找到该公海卡片的原始采集消息");
+        }
+        // 直接读取原始表 msg，不去空白、不替换链接，也不读取同步表或 msgNew。
+        return Result.OK(message.getMsg());
+    }
 
 	/**
 	 * 获取单条数据

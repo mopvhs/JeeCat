@@ -451,7 +451,7 @@ public class OceanContentHelper {
             builder.append(replace).append("\n");
         }
 
-        return builder.toString();
+        return normalizeShopLabel(builder.toString());
     }
 
     public static String interposeMsgWithRule(String msg,
@@ -584,9 +584,15 @@ public class OceanContentHelper {
             builder.append(replace).append("\n");
         }
 
-        return builder.toString();
+        return normalizeShopLabel(builder.toString());
     }
 
+    /**
+     * 清洗后补全独立成行的店铺标签，避免将已有的“旗舰店”重复补字。
+     */
+    private static String normalizeShopLabel(String msg) {
+        return msg.replaceAll("(?m)^([\\h]*)舰店([\\h]*)(?=\\r?$)", "$1旗舰店$2");
+    }
 
     public static void main(String[] args) {
 //        String msg = "\uD83D\uDE972ddd2群y-02.com/2s3zjS";

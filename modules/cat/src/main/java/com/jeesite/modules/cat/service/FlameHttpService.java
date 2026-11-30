@@ -67,6 +67,24 @@ public class FlameHttpService {
         return executeChecked("POST", url, body);
     }
 
+    /** 按真实 HTTP 状态判定兜底条件，不依赖错误文案，也不把业务错误码当成 HTTP 状态。 */
+    public static boolean hasHttpStatus(Result<?> result, int status) {
+        return result instanceof HttpFailureResult && ((HttpFailureResult) result).httpStatus == status;
+    }
+
+    /** 仅在进程内保留 HTTP 失败状态，不改变公共 Result 的字段或原有业务错误码。 */
+    private static final class HttpFailureResult extends Result<String> {
+        private static final long serialVersionUID = 1L;
+        private final int httpStatus;
+
+        private HttpFailureResult(int status) {
+            this.httpStatus = status;
+            setSuccess(false);
+            setCode(UPSTREAM_FAILURE_CODE);
+            setMessage("上游 HTTP 状态异常：" + status);
+        }
+    }
+
     /** 所有构建及执行异常都收敛为短错误，避免异常消息泄露带密钥的 URL 或请求正文。 */
     private static Result<String> executeChecked(String method, String url, String body) {
         try {
@@ -80,7 +98,7 @@ public class FlameHttpService {
                 int status = response.getStatusLine().getStatusCode();
                 if (status < 200 || status >= 300) {
                     // 404/5xx 等直接失败，不读取、更不向下游传递错误页正文。
-                    return Result.ERROR(UPSTREAM_FAILURE_CODE, "上游 HTTP 状态异常：" + status);
+                    return new HttpFailureResult(status);
                 }
                 HttpEntity entity = response.getEntity();
                 String content = entity == null ? null : EntityUtils.toString(entity, "UTF-8");

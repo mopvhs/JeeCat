@@ -51,9 +51,11 @@ import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.bucket.filter.FilterAggregationBuilder;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.springframework.stereotype.Controller;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
 
 import javax.annotation.Resource;
@@ -182,6 +184,13 @@ public class OceanController {
 //        return toPage;
 //    }
 
+
+    /** 查询公海卡片对应的最初采集文本，仅按需读取，不触发重新解析。 */
+    @GetMapping(value = "ocean/msg/original")
+    @ResponseBody
+    public Result<String> originalMessage(@RequestParam(value = "syncMsgId") Long syncMsgId) {
+        return maocheRobotCrawlerMessageSyncService.getOriginalMessage(syncMsgId);
+    }
 
     /**
      * 公海搜索

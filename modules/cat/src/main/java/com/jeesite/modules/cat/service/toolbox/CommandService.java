@@ -97,7 +97,8 @@ public class CommandService {
     // 淘宝
 //    public static Pattern tb = Pattern.compile("\\((.*?)\\)\\/|\\/(.*?)\\/\\/");
 //    public static Pattern tb = Pattern.compile("\\((.*?)\\)\\/|\\/(.*?)\\/\\/|\\$(.*?)\\$://|\\$(.*?)\\)|\\¥(.*?)\\¥");
-    public static Pattern tb = Pattern.compile("\\((.*?)\\)\\/|\\/(.*?)\\/\\/|\\$(.*?)\\$://|\\$(.*?)\\)|\\¥(.*?)\\¥|/[a-z A-Z 0-9]{6,}/");
+    // 淘口令兼容半角 ¥ 和全角 ￥，保留其他既有口令格式。
+    public static Pattern tb = Pattern.compile("\\((.*?)\\)\\/|\\/(.*?)\\/\\/|\\$(.*?)\\$://|\\$(.*?)\\)|[¥￥](.*?)[¥￥]|/[a-z A-Z 0-9]{6,}/");
 
     // 京东
     public static Pattern jd = Pattern.compile("(http|https):\\/\\/[a-zA-Z0-9-\\.]+\\.[a-z]{2,}(\\/\\S*)");
@@ -608,7 +609,7 @@ public class CommandService {
     }
 
     /**
-     * 解析淘宝中间页：优先使用 s.cyg888.cn 的完整口令，否则读取 taowords/word 参数。
+     * 解析淘宝中间页：优先还原 cyg888.cn/ios.html 复制口令，再查 s.cyg888.cn，否则读取 taowords/word。
      * 参数只有一个值时直接转换，多个值时按顺序转换并拼接对应的 tips。
      * 专用中间页的 HTTP/响应格式失败直接终止；其他 URL 解析和淘宝调用异常沿用原捕获回退规则。
      *
@@ -617,6 +618,16 @@ public class CommandService {
      */
     private boolean exchangeTbMiddlePage(JdLinkExchange exchange) {
         try {
+            // ios 页的 word 是带符号的原始口令，先还原页面复制内容，避免 apiTb 再次错误包装。
+            Result<String> iosCommand = CygIosCommandParser.parse(exchange.redirectUrl);
+            if (!iosCommand.isSuccess()) {
+                exchange.failureReason = "淘宝中间页解析失败：" + iosCommand.getMessage();
+                return false;
+            }
+            if (StringUtils.isNotBlank(iosCommand.getResult())) {
+                exchange.detail.addExchangeLog("已按初一哥 ios 页面规则提取完整淘口令");
+                return !exchangeSingleTbCommand(exchange, apiTbWithTvCommand(iosCommand.getResult()));
+            }
             URL url = new URL(EncodeUtils.decodeUrl(exchange.redirectUrl));
             Map<String, Param> parameters = extractParameterMap(url);
             Result<String> commandResult = getScyg888CnCommand(exchange.redirectUrl, parameters);
@@ -1024,7 +1035,7 @@ public class CommandService {
 
     /**
      * 获取可用于转链的真实地址，按需抓取中间页、调用解密接口并跟随正常 HTTP 跳转。
-     * HTTP 错误、超时、空响应或非法解密结果均直接失败，不把错误正文当作地址，也不在此重试。
+     * 解密接口 HTTP 502 时用已抓取页面本地解密一次；其他错误直接失败，不重试请求或执行网页脚本。
      *
      * @param url 原始地址或正常业务重试时的搜索地址
      * @param retryDomains 正常业务重试允许重新解析的域名；不命中时返回 null，沿用原搜索地址
@@ -1075,6 +1086,17 @@ public class CommandService {
                 data.put("url", html);
                 Result<String> decoded = FlameHttpService.doPostChecked(
                         "https://cat.zhizher.com/cat_url_decrypt", JsonUtils.toJSONString(data));
+                if (FlameHttpService.hasHttpStatus(decoded, 502)) {
+                    // 只对解密接口的真实 502 做一次纯本地兜底，复用 HTML，不再次请求上游。
+                    Result<String> local = LocalLinkDecryptor.decrypt(html);
+                    if (!Result.isOK(local)) {
+                        return redirectFailure(originalUrl, "解密服务",
+                                decoded.getMessage() + "；本地兜底：" + local.getMessage(), startTime);
+                    }
+                    decoded = local;
+                    logInfos.add("解密接口 HTTP 502，使用本地 DES 解密兜底");
+                    log.info("解密接口 HTTP 502，本地解密兜底成功");
+                }
                 if (!Result.isOK(decoded)) {
                     return redirectFailure(originalUrl, "解密服务", decoded.getMessage(), startTime);
                 }
